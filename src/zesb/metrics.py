@@ -127,7 +127,7 @@ def _recall_at_precision(
     y_score: list[float],
     min_precision: float,
 ) -> float:
-    if len(set(y_true)) < 2:
+    if not any(y_true):
         return 0.0
     precision, recall, _ = precision_recall_curve(y_true, y_score)
     # Exclude the final synthetic point (precision=1.0, recall=0.0) from non-trivial matches
@@ -152,7 +152,7 @@ def _recall_at_fpr(
 
 
 def _safe_binary_pr_auc(y_true: list[int], y_score: list[float]) -> float:
-    if len(set(y_true)) < 2:
+    if not any(y_true):
         return 0.0
     return float(average_precision_score(y_true, y_score))
 
@@ -208,9 +208,6 @@ def _compute_multilabel_metrics(
     per_cat_pr_auc: dict[str, float] = {}
     for cat, col_idx in cat_to_idx.items():
         col_true = y_true_mat[:, col_idx].tolist()
-        if len(set(col_true)) < 2:
-            per_cat_pr_auc[cat] = 0.0
-            continue
         col_scores = [
             y_score[i]
             if (
@@ -228,7 +225,7 @@ def _compute_multilabel_metrics(
         # Use continuous risk_score directly if only one category exists; otherwise gated score
         if len(ordered_cats) == 1:
             col_scores = y_score
-        per_cat_pr_auc[cat] = float(average_precision_score(col_true, col_scores))
+        per_cat_pr_auc[cat] = _safe_binary_pr_auc(col_true, col_scores)
 
     return micro_f1, macro_f1, per_cat_pr_auc
 

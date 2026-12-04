@@ -130,3 +130,27 @@ def test_analytical_operating_points_and_hard_negative_slices() -> None:
     # Stage exit distribution
     assert metrics.stage_exit_distribution["HASH"] == 2
     assert metrics.stage_exit_distribution["VLM"] == 1
+
+
+@pytest.mark.parametrize(
+    ("truths", "expected"),
+    [
+        ([GroundTruthState.SENSITIVE, GroundTruthState.SENSITIVE], 1.0),
+        ([GroundTruthState.SAFE, GroundTruthState.SAFE], 0.0),
+        ([], 0.0),
+    ],
+)
+def test_precision_recall_for_single_class_slices(
+    truths: list[GroundTruthState], expected: float
+) -> None:
+    scores = (0.73, 0.41)
+    results = [
+        _make_result(f"sample-{i}", truth, VerdictStatus.SENSITIVE, scores[i])
+        for i, truth in enumerate(truths)
+    ]
+    metrics = compute_benchmark_metrics(results)
+    assert metrics.effective_detection.pr_auc == pytest.approx(expected)
+    assert metrics.effective_detection.recall_at_precision_990 == pytest.approx(expected)
+    assert metrics.effective_detection.recall_at_precision_999 == pytest.approx(expected)
+    if truths:
+        assert list(metrics.strict_taxonomy.per_category_pr_auc.values()) == [expected]
