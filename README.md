@@ -207,7 +207,7 @@ docker run --rm \
 
 ## Masked Review with AI Advice
 
-`zesb review` is a web interface and study platform for reviewers who see masked images while an AI analyses the original. It measures how strongly images can be masked before reviewers stop noticing AI errors. The interface shows a masked image, the advice of an offline model, optionally a set of plausible answers with a mark for uncertain advice, and a button that reveals the original at a cost.
+`zesb review` is a web interface and study platform for reviewers who see masked images while an AI analyzes the original. It measures how strongly images can be masked before reviewers stop noticing AI errors. The interface shows a masked image, the advice of an offline model, optionally a set of plausible answers with a mark for uncertain advice, and a button that reveals the original at a cost.
 
 Try it with synthetic shapes. No dataset, model, or network is needed:
 
@@ -221,11 +221,11 @@ Open `http://127.0.0.1:8080`, enter any address that ends in `example.org`, and 
 
 | Part | Method | Library |
 | :--- | :--- | :--- |
-| Masking | Blur, pixelation, line drawing, flat-colour silhouettes on one strength scale | OpenCV, SAM 2, scikit-image |
+| Masking | Blur, pixelation, line drawing, flat-color silhouettes on one strength scale | OpenCV, SAM 2, scikit-image |
 | Strength scale | Share of detail that a classifier trained on unmasked photos can still use | scikit-learn isotonic regression |
 | Advice | Frozen image encoders with a trained head or label names, vision-language models | Transformers |
 | Uncertainty | Conformal prediction sets, calibrated for the share of AI errors that reviewers see | MAPIE |
-| Session 1 | Three-objective Bayesian optimisation of the interface for each person (exposure, accuracy, decision time) | BoTorch |
+| Session 1 | Three-objective Bayesian optimization of the interface for each person (exposure, accuracy, decision time) | BoTorch |
 | Session 2 | Unmasked view, fixed standard, group setup, and personal setup in Williams-square order | |
 | Feedback loop | Simulated retraining of a classifier on the decisions of the reviewers | scikit-learn, AutoGluon |
 | Interface | Server-side study logic, one custom trial plugin | FastAPI, jsPsych, SQLite |
@@ -255,7 +255,7 @@ The audit is needed because photos with wrong AI decisions include photos with w
 
 `docker build --target review -t zesb-review .` builds an offline container of this part. Your own material works in the same way: provide `items.jsonl`, `advice.jsonl`, a label set, and a study configuration as created by `zesb review demo`.
 
-### Data licences
+### Data licenses
 
 This repository contains no photos. Food-101 images belong to their photographers and may be used within scientific fair use. UECFood-256 is limited to non-commercial research. The questionnaire in `trust.yaml` is licensed under CC BY-SA 4.0 by Moritz Körber.
 
