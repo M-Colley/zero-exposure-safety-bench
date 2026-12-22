@@ -144,7 +144,7 @@ def _recall_at_fpr(
 ) -> float:
     if len(set(y_true)) < 2:
         return 0.0
-    fpr, tpr, _ = roc_curve(y_true, y_score)
+    fpr, tpr, _ = roc_curve(y_true, y_score, drop_intermediate=False)
     valid_mask = fpr <= max_fpr
     if not np.any(valid_mask):
         return 0.0

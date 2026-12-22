@@ -31,6 +31,24 @@ def _make_result(
     )
 
 
+def test_recall_at_fpr_includes_attainable_thresholds_for_tied_scores() -> None:
+    positives = [0.90, 0.80, 0.70]
+    negatives = [0.80, 0.70, *([0.01] * 98)]
+    results = [
+        _make_result(f"positive-{i}", GroundTruthState.SENSITIVE, VerdictStatus.SENSITIVE, score)
+        for i, score in enumerate(positives)
+    ]
+    results.extend(
+        _make_result(f"negative-{i}", GroundTruthState.SAFE, VerdictStatus.SAFE, score)
+        for i, score in enumerate(negatives)
+    )
+    detection = compute_benchmark_metrics(results).effective_detection
+
+    # At threshold 0.80, two of three positives and one of 100 negatives qualify.
+    assert detection.recall_at_fpr_010 == pytest.approx(2 / 3)
+    assert detection.recall_at_fpr_001 == pytest.approx(1 / 3)
+
+
 def test_analytical_operating_points_and_hard_negative_slices() -> None:
     """Verify Recall@99.9% Precision, Recall@0.1% FPR, and tag-stratified FPR."""
     results: list[CascadeResult] = []
