@@ -36,6 +36,7 @@ CHECKPOINTS = {
     "clip": "openai/clip-vit-base-patch32",
     "siglip2": "google/siglip2-base-patch16-224",
     "qwen3-vl": "Qwen/Qwen3-VL-2B-Instruct",
+    "qwen3-vl-embedding": "Qwen/Qwen3-VL-Embedding-2B",
 }
 
 
@@ -99,6 +100,43 @@ class Embedder:
         return np.asarray(
             self.torch.nn.functional.normalize(features.float(), dim=-1).cpu(), dtype=np.float32
         )
+
+
+class SentenceEmbedder(Embedder):
+    """Image encoder in the Sentence Transformers format, for example Qwen3-VL-Embedding."""
+
+    def __init__(self, checkpoint: str) -> None:
+        from sentence_transformers import SentenceTransformer
+
+        self.checkpoint = CHECKPOINTS.get(checkpoint, checkpoint)
+        self.model = SentenceTransformer(self.checkpoint, model_kwargs={"dtype": "auto"})
+
+    def images(self, batch: Sequence[ImageArray]) -> Array:
+        """Unit-length embeddings of RGB images."""
+        from PIL import Image
+
+        photos = [Image.fromarray(image) for image in batch]
+        return np.asarray(
+            self.model.encode(photos, normalize_embeddings=True, show_progress_bar=False),
+            dtype=np.float32,
+        )
+
+    def zero_shot(self, features: Array, labels: LabelSet) -> Array:
+        """Not defined: these checkpoints have no calibrated image-text temperature."""
+        raise SafeError("This model needs a trained head")
+
+
+def load_embedder(checkpoint: str) -> Embedder:
+    """Encoder for a name in ``CHECKPOINTS``, a Hugging Face repository, or a local folder."""
+    from transformers.utils import cached_file
+
+    marker = cached_file(
+        CHECKPOINTS.get(checkpoint, checkpoint),
+        "modules.json",
+        _raise_exceptions_for_missing_entries=False,
+        _raise_exceptions_for_connection_errors=False,
+    )
+    return SentenceEmbedder(checkpoint) if marker else Embedder(checkpoint)
 
 
 def softmax(logits: NDArray[Any]) -> Array:
@@ -226,6 +264,20 @@ class VisionLanguageChooser:
         self.question = f"Which option does the photo show?\n{options}\nAnswer with one letter."
         encode = self.processor.tokenizer.encode
         self.letter_ids = [encode(letter)[0] for letter in letters[: len(labels.labels)]]
+
+    def score(self, items: Sequence[Item], media_dir: Path, cache: Path) -> Array:
+        """Label probabilities of all items; finished items are stored and not scored again."""
+        known: dict[str, Array] = {}
+        if cache.exists():
+            with np.load(cache) as stored:
+                known = dict(zip(stored["item_ids"], stored["probabilities"], strict=True))
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        missing = [item for item in items if item.item_id not in known]
+        for number, item in enumerate(missing, start=1):
+            known[item.item_id] = self.probabilities(read_rgb(media_dir / item.file))
+            if number % 500 == 0 or number == len(missing):
+                np.savez(cache, item_ids=list(known), probabilities=np.stack(list(known.values())))
+        return np.stack([known[item.item_id] for item in items])
 
     def probabilities(self, image: ImageArray) -> Array:
         """Label probabilities of one photo."""

@@ -6,6 +6,7 @@ import hashlib
 import io
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from pathlib import Path
 from typing import Literal
 
@@ -177,7 +178,7 @@ def prepare_food(
         jobs += _uecfood_jobs(uecfood256, labels)
     if not jobs:
         raise SafeError("No photos found. Check the dataset folders.")
-    with ProcessPoolExecutor() as pool:
+    with ProcessPoolExecutor(mp_context=get_context("spawn")) as pool:
         prepared = pool.map(_prepare, jobs, [media_dir] * len(jobs), chunksize=64)
         unique: dict[str, Item] = {}
         clashes: set[str] = set()

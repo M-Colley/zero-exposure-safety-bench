@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
@@ -172,7 +171,6 @@ class StudyConfig(BaseModel):
     session_2: TestSession
     accuracy_tolerance: float = Unit
     payment: Payment
-    feedback: Literal["none", "block"] = "none"
 
     @classmethod
     def load(cls, path: Path) -> StudyConfig:

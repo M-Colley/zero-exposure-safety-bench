@@ -8,7 +8,10 @@ round labelled on the original photo.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import csv
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -16,6 +19,7 @@ from numpy.typing import NDArray
 from pydantic import BaseModel, Field
 
 from zesb.review.items import STRICT
+from zesb.schemas import SafeError
 
 Array = NDArray[Any]
 
@@ -27,6 +31,28 @@ class ReviewRates(BaseModel):
 
     advice_right: float = Field(ge=0.0, le=1.0)
     advice_wrong: float = Field(ge=0.0, le=1.0)
+
+
+def observed_rates(trials: Path) -> dict[str, ReviewRates]:
+    """Rates per condition of session 2 from an exported trial table, plus perfect review."""
+    seen: Counter[tuple[str, str]] = Counter()
+    correct: Counter[tuple[str, str]] = Counter()
+    with trials.open(encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            if row["session"] == "2" and row["phase"] != "practice":
+                cell = (row["condition"], row["advice_correct"])
+                seen[cell] += 1
+                correct[cell] += int(row["correct"])
+    conditions = list(dict.fromkeys(condition for condition, _ in seen))
+    if not conditions or any(seen[c, kind] == 0 for c in conditions for kind in "01"):
+        raise SafeError("Every condition needs session 2 trials with right and with wrong advice")
+    rates = {
+        c: ReviewRates(
+            advice_right=correct[c, "1"] / seen[c, "1"], advice_wrong=correct[c, "0"] / seen[c, "0"]
+        )
+        for c in conditions
+    }
+    return {"perfect": ReviewRates(advice_right=1.0, advice_wrong=1.0)} | rates
 
 
 class LoopSettings(BaseModel):
@@ -97,6 +123,7 @@ def run_loop(
             {
                 "round": float(number),
                 "accuracy": float((predicted == test[1]).mean()),
+                "missed": float((~predicted[test[1] == 1]).mean()),
                 "wrong_labels": float((labels != target[known]).mean()),
                 "labels": float(len(labels)),
             }
@@ -122,14 +149,15 @@ def compare_loops(
     target: Array,
     test: tuple[Array, Array],
     conditions: Mapping[str, ReviewRates],
-    settings: LoopSettings,
+    settings: Sequence[LoopSettings],
     seeds: int = 10,
     make_model: Callable[[], Any] = logistic_model,
 ) -> list[dict[str, Any]]:
-    """Run the loop for several review conditions with the same item orders."""
+    """Run the loop for several review conditions and settings with the same item orders."""
     return [
-        {"condition": name, "seed": seed, **row}
+        {"condition": name, "verified_share": setting.verified_share, "seed": seed, **row}
+        for setting in settings
         for name, rates in conditions.items()
         for seed in range(seeds)
-        for row in run_loop(features, target, test, rates, settings, seed, make_model)
+        for row in run_loop(features, target, test, rates, setting, seed, make_model)
     ]

@@ -7,6 +7,7 @@ import json
 import sys
 from collections import Counter
 from collections.abc import Sequence
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -14,11 +15,12 @@ import numpy as np
 import typer
 
 from zesb.review.advice import Advice, benchmark, build_advice
-from zesb.review.items import LabelSet, prepare_food, read_items, write_jsonl
+from zesb.review.items import Item, LabelSet, prepare_food, read_items, write_jsonl
 from zesb.schemas import SafeError
 
 if TYPE_CHECKING:
     from zesb.review.engine import Engine
+    from zesb.review.models import Array, Embedder
     from zesb.review.store import IdentityStore
 
 app = typer.Typer(help="Masked review with AI advice.", no_args_is_help=True)
@@ -32,6 +34,23 @@ FOOD_LABELS = Path("configs/labels_food.yaml")
 
 def _json(path: Path, content: Any) -> None:
     path.write_text(json.dumps(content, indent=1) + "\n", encoding="utf-8")
+
+
+class Method(StrEnum):
+    """How a model turns a photo into label probabilities."""
+
+    HEAD = "head"
+    NAMES = "names"
+    QUESTION = "question"
+
+
+def _features(model: str, items: list[Item], data: Path) -> tuple[Embedder, Array]:
+    """Encoder and cached embeddings of all items."""
+    from zesb.review.models import embed_items, load_embedder
+
+    embedder = load_embedder(model)
+    cache = data / "embeddings" / f"{embedder.checkpoint.replace('/', '_')}.npz"
+    return embedder, embed_items(embedder, items, data / "media", cache=cache)
 
 
 def _read_advice(data: Path) -> list[Advice]:
@@ -58,11 +77,21 @@ def prepare(
 @app.command()
 def advise(
     data: DataOption,
-    model: Annotated[str, typer.Option("--model", help="convnext, clip, siglip2, or a path.")],
+    model: Annotated[
+        str,
+        typer.Option(
+            "--model", help="resnet18, convnext, clip, siglip2, qwen3-vl, or a checkpoint."
+        ),
+    ],
     labels: LabelsOption = FOOD_LABELS,
-    head: Annotated[
-        bool, typer.Option("--head/--zero-shot", help="Train a head, or use label names only.")
-    ] = True,
+    method: Annotated[
+        Method,
+        typer.Option(
+            "--method",
+            help="Head trained on embeddings, similarity to label names, or multiple-choice "
+            "question to a vision-language model.",
+        ),
+    ] = Method.HEAD,
     coverage: Annotated[float, typer.Option("--coverage", min=0.5, max=0.99)] = 0.90,
     study_accuracy: Annotated[
         float | None,
@@ -73,23 +102,22 @@ def advise(
     ] = None,
 ) -> None:
     """Benchmark one offline model and optionally store its advice for the study."""
-    from zesb.review.models import Embedder, embed_items, train_head
+    from zesb.review.models import CHECKPOINTS, VisionLanguageChooser, train_head
 
     label_set, items = LabelSet.load(labels), read_items(data / "items.jsonl")
-    embedder = Embedder(model)
-    slug = embedder.checkpoint.replace("/", "_")
-    features = embed_items(
-        embedder, items, data / "media", cache=data / "embeddings" / f"{slug}.npz"
-    )
-    name = f"{embedder.checkpoint} ({'trained head' if head else 'zero-shot'})"
-    if head:
-        train = np.array([item.split == "train" for item in items])
-        classifier = train_head(
-            features[train], [i.label for i in items if i.split == "train"], label_set
-        )
-        probabilities = classifier.predict_proba(features)
+    name = f"{CHECKPOINTS.get(model, model)} ({method.value})"
+    if method is Method.QUESTION:
+        items = [item for item in items if item.split != "train"]
+        cache = data / "embeddings" / f"{CHECKPOINTS.get(model, model).replace('/', '_')}_q.npz"
+        probabilities = VisionLanguageChooser(model, label_set).score(items, data / "media", cache)
     else:
-        probabilities = embedder.zero_shot(features, label_set)
+        embedder, features = _features(model, items, data)
+        if method is Method.HEAD:
+            train = np.array([item.split == "train" for item in items])
+            names = [item.label for item in items if item.split == "train"]
+            probabilities = train_head(features[train], names, label_set).predict_proba(features)
+        else:
+            probabilities = embedder.zero_shot(features, label_set)
     advice = build_advice(items, probabilities, label_set, coverage)
     reports = [report.model_dump() for report in benchmark(name, advice)]
     path = data / "benchmark.json"
@@ -131,14 +159,10 @@ def calibrate(
     per_label: Annotated[int, typer.Option("--per-label", min=5)] = 30,
 ) -> None:
     """Measure the detail each mask setting removes and write the common strength scale."""
-    from zesb.review.models import Embedder, calibrate_masks, embed_items, train_head
+    from zesb.review.models import calibrate_masks, train_head
 
     label_set, items = LabelSet.load(labels), read_items(data / "items.jsonl")
-    embedder = Embedder(model)
-    slug = embedder.checkpoint.replace("/", "_")
-    features = embed_items(
-        embedder, items, data / "media", cache=data / "embeddings" / f"{slug}.npz"
-    )
+    embedder, features = _features(model, items, data)
     train = np.array([item.split == "train" for item in items])
     head = train_head(features[train], [i.label for i in items if i.split == "train"], label_set)
     sample = [
@@ -326,15 +350,27 @@ def export(
         typer.echo(f"{rows:7d}  {name}.csv")
 
 
+def _print_table(rows: list[dict[str, Any]]) -> None:
+    if rows:
+        writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+@app.command()
+def reminders(config: ConfigOption, instance: InstanceOption) -> None:
+    """Print who still has to take session 2 and when. Personal data: handle accordingly."""
+    from zesb.review.export import waiting_rows
+
+    _print_table(waiting_rows(*_open(config, instance)))
+
+
 @app.command()
 def payments(config: ConfigOption, instance: InstanceOption) -> None:
     """Print the payment list with e-mail addresses. Personal data: handle accordingly."""
     from zesb.review.export import payment_rows
 
-    engine, identity = _open(config, instance)
-    writer = csv.DictWriter(sys.stdout, fieldnames=["email", "sessions", "due"])
-    writer.writeheader()
-    writer.writerows(payment_rows(engine, identity))
+    _print_table(payment_rows(*_open(config, instance)))
 
 
 @app.command()
@@ -360,24 +396,93 @@ def withdraw(
 
 
 @app.command()
+def loop(
+    data: DataOption,
+    model: Annotated[str, typer.Option("--model", help="Encoder of the simulated classifier.")],
+    export: Annotated[Path, typer.Option("--export", help="Folder with the exported study data.")],
+    out: Annotated[Path, typer.Option("--out", help="Table to write (CSV).")],
+    labels: LabelsOption = FOOD_LABELS,
+    verified: Annotated[
+        list[float] | None,
+        typer.Option("--verified", help="Share of uncertain items labelled on the original."),
+    ] = None,
+    seeds: Annotated[int, typer.Option("--seeds", min=1)] = 10,
+    autogluon: Annotated[
+        int | None,
+        typer.Option("--autogluon", help="Seconds per AutoGluon fit instead of a linear model."),
+    ] = None,
+) -> None:
+    """Simulate a classifier that is retrained on the decisions of the reviewers."""
+    from zesb.review.feedback import (
+        AutoGluonModel,
+        LoopSettings,
+        compare_loops,
+        logistic_model,
+        observed_rates,
+    )
+
+    label_set, items = LabelSet.load(labels), read_items(data / "items.jsonl")
+    _, features = _features(model, items, data)
+    target = np.array([int(label_set[item.label].target) for item in items])
+    source = items[0].source
+    train = np.array([i.split == "train" and i.source == source for i in items])
+    test = np.array([i.split == "pool" and i.source == source for i in items])
+    rows = compare_loops(
+        features[train],
+        target[train],
+        (features[test], target[test]),
+        observed_rates(export / "trials.csv"),
+        [LoopSettings(verified_share=share) for share in verified or [0.0, 0.1]],
+        seeds,
+        logistic_model if autogluon is None else lambda: AutoGluonModel(autogluon),
+    )
+    with out.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    last = max(row["round"] for row in rows)
+    for share in sorted({row["verified_share"] for row in rows}):
+        for condition in dict.fromkeys(row["condition"] for row in rows):
+            final = [
+                row
+                for row in rows
+                if (row["condition"], row["verified_share"], row["round"])
+                == (condition, share, last)
+            ]
+            means = {
+                key: float(np.mean([row[key] for row in final]))
+                for key in ("accuracy", "missed", "wrong_labels")
+            }
+            typer.echo(
+                f"{condition:10s} verified {share:.2f}  accuracy {means['accuracy']:.3f}  "
+                f"missed {means['missed']:.3f}  wrong labels {means['wrong_labels']:.3f}"
+            )
+
+
+@app.command()
 def simulate(
     config: ConfigOption,
     instance: InstanceOption,
     participants: Annotated[int, typer.Option("--participants", min=2)] = 4,
     seed: Annotated[int, typer.Option("--seed")] = 0,
+    parallel: Annotated[
+        int, typer.Option("--parallel", min=1, help="People at the same time; 1 is reproducible.")
+    ] = 1,
 ) -> None:
     """Run the whole study with simulated reviewers through the web interface."""
     if (instance / "study.sqlite").exists():
         raise SafeError("Use a new instance folder for simulated data")
     engine, identity = _open(config, instance, pilot=True)
-    finals = simulate_study(engine, identity, participants, seed)
+    finals = simulate_study(engine, identity, participants, seed, parallel)
     typer.echo(f"Session 1: {finals[0]}  Session 2: {finals[1]}")
 
 
 def simulate_study(
-    engine: Engine, identity: IdentityStore, participants: int, seed: int
+    engine: Engine, identity: IdentityStore, participants: int, seed: int, parallel: int = 1
 ) -> Sequence[Counter[str]]:
     """Both sessions for a group of simulated people; returns their final screens."""
+    from concurrent.futures import ThreadPoolExecutor
+
     from starlette.testclient import TestClient
 
     from zesb.review.server import create_app
@@ -389,6 +494,7 @@ def simulate_study(
         SimulatedParticipant(TestClient(web), engine, identity, f"sim{i}@{domain}", seed + i)
         for i in range(participants)
     ]
-    first = Counter(person.run() for person in people)
-    engine.freeze()
-    return first, Counter(person.run() for person in people)
+    with ThreadPoolExecutor(parallel) as pool:
+        first = Counter(pool.map(SimulatedParticipant.run, people))
+        engine.freeze()
+        return first, Counter(pool.map(SimulatedParticipant.run, people))

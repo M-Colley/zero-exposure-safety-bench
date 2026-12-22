@@ -49,11 +49,14 @@ models = [
     "mapie>=1.2",
     "markdown-it-py>=4.0",
     "scikit-image>=0.26",
+    "sentence-transformers>=5.2",
     "torch>=2.9",
     "torchvision>=0.24",
     "transformers>=5.0",
     "uvicorn>=0.38",
 ]
+# Ensembles for the feedback loop simulation.
+automl = ["autogluon.tabular>=1.6 ; python_version < '3.14'"]
 linux-vpdq = ["vpdq>=0.2.5 ; sys_platform == 'linux'"]
 
 [project.scripts]
@@ -115,6 +118,7 @@ module = [
     "gpytorch.*",
     "transformers.*",
     "autogluon.*",
+    "sentence_transformers.*",
 ]
 ignore_missing_imports = true
 

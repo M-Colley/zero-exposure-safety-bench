@@ -129,6 +129,17 @@ def export_study(engine: Engine, out: Path) -> dict[str, int]:
     }
 
 
+def waiting_rows(engine: Engine, identity: IdentityStore) -> list[dict[str, Any]]:
+    """People who still have to take session 2, with the first and last day to start it."""
+    rows = []
+    for person in identity.all("SELECT email, code FROM people ORDER BY email"):
+        window = engine.opening(person["code"])
+        if window and engine.current(person["code"]):
+            first, last = (f"{day:%Y-%m-%d}" for day in window)
+            rows.append({"email": person["email"], "first_day": first, "last_day": last})
+    return rows
+
+
 def payment_rows(engine: Engine, identity: IdentityStore) -> list[dict[str, Any]]:
     """Amount due per person. The bonus is the share of the highest possible score."""
     plan, config = engine.config.payment, engine.config

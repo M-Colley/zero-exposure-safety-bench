@@ -227,6 +227,7 @@ Open `http://127.0.0.1:8080`, enter any address that ends in `example.org`, and 
 | Uncertainty | Conformal prediction sets, calibrated for the share of AI errors that reviewers see | MAPIE |
 | Session 1 | Three-objective Bayesian optimisation of the interface for each person (exposure, accuracy, decision time) | BoTorch |
 | Session 2 | Unmasked view, fixed standard, group setup, and personal setup in Williams-square order | |
+| Feedback loop | Simulated retraining of a classifier on the decisions of the reviewers | scikit-learn, AutoGluon |
 | Interface | Server-side study logic, one custom trial plugin | FastAPI, jsPsych, SQLite |
 
 The server sends opaque trial tokens. Labels, conditions, and correct answers stay on the server, and an original leaves it only after the reveal is recorded. E-mail addresses, consent, and payments are stored in a separate file from responses. A reload or lost connection continues at the same trial.
@@ -236,7 +237,8 @@ The server sends opaque trial tokens. Labels, conditions, and correct answers st
 ```bash
 uv sync --extra models   # adds the image models; use a machine with a GPU
 uv run zesb review prepare --food101 food-101 --uecfood256 UECFOOD256 --out data
-uv run zesb review advise --data data --model siglip2 --zero-shot      # benchmark only
+uv run zesb review advise --data data --model siglip2 --method names       # benchmark only
+uv run zesb review advise --data data --model qwen3-vl --method question   # benchmark only
 uv run zesb review advise --data data --model resnet18 --study-accuracy 0.8
 uv run zesb review segment --data data
 uv run zesb review calibrate --data data --model clip
@@ -246,6 +248,7 @@ uv run zesb review check --config study.yaml
 uv run zesb review serve --config study.yaml --instance main
 uv run zesb review freeze --config study.yaml --instance main           # after session 1
 uv run zesb review export --config study.yaml --instance main --out export
+uv run zesb review loop --data data --model qwen3-vl-embedding --export export --out loop.csv
 ```
 
 The audit is needed because photos with wrong AI decisions include photos with wrong dataset labels. Raters see both names in random order and do not learn which one the AI gave.

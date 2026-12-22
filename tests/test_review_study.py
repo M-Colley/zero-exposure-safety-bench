@@ -22,7 +22,8 @@ from zesb.review.cli import simulate_study
 from zesb.review.config import Setup, StudyConfig
 from zesb.review.demo import create_demo
 from zesb.review.engine import CONDITIONS, WILLIAMS_SQUARE, Engine, open_engine
-from zesb.review.export import export_study, payment_rows
+from zesb.review.export import export_study, payment_rows, waiting_rows
+from zesb.review.feedback import observed_rates
 from zesb.review.masking import MaskStyle
 from zesb.review.optimise import BlockResult, GroupModel, initial_setups, propose
 from zesb.review.server import create_app, normalise_email
@@ -289,7 +290,7 @@ def test_group_model_finds_the_strongest_mask_within_the_tolerance(demo_config: 
 @pytest.fixture(scope="session")
 def completed(demo_config: Path, tmp_path_factory: pytest.TempPathFactory) -> tuple[Site, Path]:
     site = Site(demo_config, tmp_path_factory.mktemp("instance"))
-    first, second = simulate_study(site.engine, site.identity, participants=5, seed=0)
+    first, second = simulate_study(site.engine, site.identity, participants=5, seed=0, parallel=5)
     assert first == {"wait": 5}
     assert second == {"finished": 5}
     out = tmp_path_factory.mktemp("export")
@@ -359,6 +360,25 @@ def test_optimisation_log_and_payments(completed: tuple[Site, Path]) -> None:
     assert all(plan.session_1 + plan.session_2 < r["due"] <= plan.highest for r in rows)
 
 
+def test_feedback_loop_uses_the_observed_review_rates(
+    completed: tuple[Site, Path], tmp_path: Path
+) -> None:
+    table = completed[1] / "trials.csv"
+    rates = observed_rates(table)
+    assert next(iter(rates)) == "perfect"
+    assert set(rates) == {"perfect", *CONDITIONS}
+    wrong = [
+        int(row["correct"])
+        for row in _table(table)
+        if (row["session"], row["condition"], row["advice_correct"]) == ("2", "standard", "0")
+    ]
+    assert rates["standard"].advice_wrong == pytest.approx(np.mean(wrong))
+    empty = tmp_path / "trials.csv"
+    empty.write_text(table.read_text(encoding="utf-8").splitlines()[0] + "\n", encoding="utf-8")
+    with pytest.raises(SafeError, match="right and with wrong advice"):
+        observed_rates(empty)
+
+
 def test_withdrawal_deletes_all_responses(demo_config: Path, tmp_path: Path) -> None:
     site = Site(demo_config, tmp_path)
     client, _ = _start(site)
@@ -367,6 +387,16 @@ def test_withdrawal_deletes_all_responses(demo_config: Path, tmp_path: Path) -> 
     for table in ("participants", "blocks", "trials", "steps", "answers"):
         assert not site.engine.store.all(f"SELECT 1 FROM {table}")
     assert client.get("/api/screen").status_code == 401
+
+
+def test_reminders_list_people_between_the_sessions(site: Site) -> None:
+    _start(site)
+    assert waiting_rows(site.engine, site.identity) == []
+    code = site.identity.all("SELECT code FROM people")[0]["code"]
+    site.engine.store.finish_step(code, "end_1")
+    [row] = waiting_rows(site.engine, site.identity)
+    assert row["email"] == "ann@example.org"
+    assert row["first_day"] <= row["last_day"]
 
 
 def test_session_2_opens_only_inside_its_window(
