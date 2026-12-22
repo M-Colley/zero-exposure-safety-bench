@@ -63,6 +63,7 @@ class Engine:
         self.config = config
         self.store = store
         self.pilot = pilot
+        self.places = config.payment.pilots if pilot else config.payment.participants
         self.labels = LabelSet.load(config.labels)
         self.scale = MaskScale.load(config.data / "mask_scale.json")
         advice = [
@@ -83,7 +84,7 @@ class Engine:
                     self._text(step.name)
                 elif step.kind != "block":
                     self._form(step)
-            for name in ("wait", "closed", "expired", "finished"):
+            for name in ("wait", "closed", "full", "expired", "finished"):
                 self._text(name)
         except (OSError, yaml.YAMLError, TypeError) as exc:
             raise SafeError(f"Study texts are incomplete or invalid: {exc}") from None
@@ -147,6 +148,8 @@ class Engine:
             frozen = self.store.one("SELECT 1 FROM frozen LIMIT 1") is not None
             if step.session == 1 and frozen:
                 return self._text("closed", final=True)
+            if step.name == "consent" and self.store.places_taken() >= self.places:
+                return self._text("full", final=True)
             if step.session == 2:
                 window = self.opening(code)
                 assert window is not None

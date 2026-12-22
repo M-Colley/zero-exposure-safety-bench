@@ -22,9 +22,11 @@ from zesb.schemas import SafeError
 
 CODE_VALID = timedelta(minutes=20)
 CODE_INTERVAL = timedelta(seconds=30)
+CODES_PER_MINUTE = 30
 MAX_ATTEMPTS = 5
 LOGIN_VALID = timedelta(hours=12)
 INVITATION_VALID = timedelta(days=60)
+PLACE_RESERVED = timedelta(hours=3)
 
 STUDY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS participants(
@@ -137,6 +139,12 @@ class IdentityStore(Database):
             row = db.execute("SELECT issued FROM login_codes WHERE email = ?", (email,)).fetchone()
             if row is not None and row["issued"] > (now() - CODE_INTERVAL).isoformat():
                 return None
+            recent = db.execute(
+                "SELECT COUNT(*) AS n FROM login_codes WHERE issued > ?",
+                ((now() - timedelta(minutes=1)).isoformat(),),
+            ).fetchone()
+            if recent["n"] >= CODES_PER_MINUTE:
+                raise SafeError("Too many people log in right now. Please try again in a minute.")
             db.execute(
                 "INSERT OR REPLACE INTO login_codes VALUES (?, ?, ?, 0)",
                 (email, _digest(email + code), now().isoformat()),
@@ -238,6 +246,16 @@ class StudyStore(Database):
             row = self.one("SELECT * FROM participants WHERE code = ?", code)
         assert row is not None
         return row
+
+    def places_taken(self) -> int:
+        """People who finished session 1 or started it so recently that they may still finish."""
+        row = self.one(
+            "SELECT COUNT(DISTINCT code) AS n FROM steps "
+            "WHERE step = 'end_1' OR (step = 'consent' AND finished > ?)",
+            (now() - PLACE_RESERVED).isoformat(),
+        )
+        assert row is not None
+        return int(row["n"])
 
     def test_order(self, code: str) -> int:
         """Running number of the participant among those who started session 2.

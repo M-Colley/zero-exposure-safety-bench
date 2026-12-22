@@ -28,7 +28,7 @@ from zesb.review.feedback import observed_rates
 from zesb.review.masking import MaskStyle
 from zesb.review.optimise import BlockResult, GroupModel, initial_setups, propose
 from zesb.review.server import create_app, normalise_email
-from zesb.review.store import IdentityStore
+from zesb.review.store import CODES_PER_MINUTE, PLACE_RESERVED, IdentityStore, now
 from zesb.schemas import SafeError
 
 
@@ -113,6 +113,14 @@ def test_login_codes_expire_after_wrong_attempts_and_single_use(site: Site) -> N
     assert other.post("/api/verify", json=used).status_code == 400
 
 
+def test_the_website_cannot_be_used_to_send_mail_in_bulk(site: Site) -> None:
+    for number in range(CODES_PER_MINUTE):
+        site.identity.issue_code(f"p{number}@example.org")
+    answer = TestClient(site.app).post("/api/login", json={"email": "ann@example.org"})
+    assert answer.status_code == 400
+    assert "try again in a minute" in answer.json()["detail"]
+
+
 def test_consent_is_required_and_personal_data_stay_separate(site: Site) -> None:
     client = site.login("ann@example.org")
     assert client.get("/api/screen").json()["screen"] == "consent"
@@ -128,6 +136,20 @@ def test_invitation_links_work_without_an_address(site: Site) -> None:
     assert client.get(f"/enter/{token}").status_code == 200
     assert client.get("/api/screen").json()["screen"] == "consent"
     assert TestClient(site.app).get("/enter/wrong").status_code == 404
+
+
+def test_paid_places_are_limited_and_unused_places_become_free(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site.engine.places = 1
+    first = site.login("ann@example.org")
+    second = site.login("bob@example.org")
+    _finish(first, "consent", agree="yes")
+    assert _finish(second, "consent", agree="yes")["step"] == "full"
+    assert first.get("/api/screen").json()["step"] == "intro_1"
+    later = now() + PLACE_RESERVED
+    monkeypatch.setattr("zesb.review.store.now", lambda: later)
+    assert second.get("/api/screen").json()["step"] == "consent"
 
 
 def test_fixed_setups_replace_the_optimiser_in_rotated_order(

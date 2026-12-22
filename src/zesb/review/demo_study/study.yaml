@@ -23,4 +23,4 @@ session_2:
   earliest_day: 0
   latest_day: 30
 accuracy_tolerance: 0.05
-payment: {session_1: 5.0, session_2: 5.0, max_bonus: 2.0, participants: 10, budget: 150.0}
+payment: {session_1: 5.0, session_2: 5.0, max_bonus: 2.0, participants: 10, pilots: 5, budget: 180.0}

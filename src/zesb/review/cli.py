@@ -497,6 +497,7 @@ def simulate_study(
     from zesb.review.server import create_app
     from zesb.review.simulate import SimulatedParticipant
 
+    engine.places = participants
     web = create_app(engine, identity, mailer=lambda *_: None, secure_cookie=False)
     domain = engine.config.email_domains[0]
     people = [
