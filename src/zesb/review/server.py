@@ -7,7 +7,7 @@ server, and the original photo is sent only after a reveal was recorded.
 # FastAPI evaluates the annotations of nested functions, so they must not be postponed here.
 import os
 import smtplib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from email.message import EmailMessage
 from importlib.resources import files
 from typing import Annotated, Any
@@ -102,9 +102,13 @@ def smtp_mailer() -> Mailer:
 
 
 def create_app(
-    engine: Engine, identity: IdentityStore, mailer: Mailer, secure_cookie: bool = True
+    engine: Engine,
+    identity: IdentityStore,
+    mailer: Mailer,
+    secure_cookie: bool = True,
+    earlier: Sequence[IdentityStore] = (),
 ) -> FastAPI:
-    """Application for one study instance."""
+    """Application for one study instance. People from ``earlier`` instances cannot log in."""
     app = FastAPI(title="zesb review", docs_url=None, redoc_url=None, openapi_url=None)
     static = files("zesb.review") / "static"
 
@@ -150,6 +154,8 @@ def create_app(
         email = normalise_email(
             body.email, engine.config.email_domains, engine.config.blocked_domains
         )
+        if any(other.knows(email) for other in earlier):
+            raise SafeError("You already took part in an earlier part of this study. Thank you.")
         code = identity.issue_code(email)
         if code is not None:
             mailer(email, code)

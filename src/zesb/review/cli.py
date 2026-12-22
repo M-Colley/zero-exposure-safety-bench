@@ -330,11 +330,16 @@ def serve(
     print_codes: Annotated[
         bool, typer.Option("--print-codes", help="Print login codes; for local tests only.")
     ] = False,
+    exclude: Annotated[
+        list[Path] | None,
+        typer.Option("--exclude", help="Earlier instance whose people cannot take part again."),
+    ] = None,
 ) -> None:
     """Run the study website. Put a reverse proxy with HTTPS in front of it."""
     import uvicorn
 
     from zesb.review.server import create_app, smtp_mailer
+    from zesb.review.store import IdentityStore
 
     engine, identity = _open(config, instance, pilot)
 
@@ -342,7 +347,12 @@ def serve(
         typer.echo(f"Login code for {email}: {code}")
 
     mailer = print_code if print_codes else smtp_mailer()
-    web = create_app(engine, identity, mailer, secure_cookie=not print_codes)
+    earlier = []
+    for folder in exclude or []:
+        if not (folder / "identity.sqlite").exists():
+            raise SafeError(f"There is no earlier instance in {folder}")
+        earlier.append(IdentityStore(folder / "identity.sqlite"))
+    web = create_app(engine, identity, mailer, not print_codes, earlier)
     uvicorn.run(web, host=host, port=port, access_log=False, server_header=False)
 
 

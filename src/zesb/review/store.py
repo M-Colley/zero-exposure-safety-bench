@@ -132,6 +132,10 @@ class IdentityStore(Database):
     def __init__(self, path: Path) -> None:
         super().__init__(path, IDENTITY_SCHEMA)
 
+    def knows(self, email: str) -> bool:
+        """Whether this address has logged in."""
+        return self.one("SELECT 1 FROM people WHERE email = ?", email) is not None
+
     def issue_code(self, email: str) -> str | None:
         """New six-digit login code, or None when the last one was issued seconds ago."""
         code = f"{secrets.randbelow(10**6):06d}"

@@ -122,6 +122,16 @@ def test_the_website_cannot_be_used_to_send_mail_in_bulk(site: Site) -> None:
     assert "try again in a minute" in answer.json()["detail"]
 
 
+def test_people_from_an_earlier_part_cannot_take_part_again(site: Site, tmp_path: Path) -> None:
+    site.login("ann@example.org")
+    later = IdentityStore(tmp_path / "later" / "identity.sqlite")
+    app = create_app(site.engine, later, lambda *_: None, earlier=[site.identity])
+    client = TestClient(app)
+    refused = client.post("/api/login", json={"email": "Ann+2@example.org"})
+    assert refused.status_code == 400 and "earlier part" in refused.json()["detail"]
+    assert client.post("/api/login", json={"email": "bob@example.org"}).status_code == 200
+
+
 def test_consent_is_required_and_personal_data_stay_separate(site: Site) -> None:
     client = site.login("ann@example.org")
     assert client.get("/api/screen").json()["screen"] == "consent"
