@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
+from sklearn.metrics import average_precision_score, roc_auc_score
 
 from zesb.metrics import compute_benchmark_metrics
 from zesb.schemas import CascadeResult, GroundTruthState, VerdictStatus
@@ -148,3 +150,72 @@ def test_analytical_operating_points_and_hard_negative_slices() -> None:
     # Stage exit distribution
     assert metrics.stage_exit_distribution["HASH"] == 2
     assert metrics.stage_exit_distribution["VLM"] == 1
+
+
+def _random_results(n: int, seed: int) -> list[CascadeResult]:
+    rng = np.random.default_rng(seed)
+    results = []
+    for i in range(n):
+        sensitive = bool(rng.random() < 0.3)
+        score = round(float(np.clip(rng.normal(0.6 if sensitive else 0.4, 0.2), 0, 1)), 2)
+        results.append(
+            _make_result(
+                f"r{i}",
+                GroundTruthState.SENSITIVE if sensitive else GroundTruthState.SAFE,
+                VerdictStatus.SENSITIVE if score >= 0.5 else VerdictStatus.SAFE,
+                score,
+                tag=None if sensitive else "lookalike",
+            )
+        )
+    return results
+
+
+def test_ranking_metrics_match_scikit_learn_with_tied_scores() -> None:
+    results = _random_results(400, seed=1)
+    labels = [r.ground_truth == GroundTruthState.SENSITIVE for r in results]
+    scores = [r.risk_score for r in results]
+    detection = compute_benchmark_metrics(results, bootstrap=0).effective_detection
+    assert detection.pr_auc == pytest.approx(average_precision_score(labels, scores))
+    assert detection.roc_auc == pytest.approx(roc_auc_score(labels, scores))
+
+
+def test_confidence_intervals_cover_the_estimates_and_are_reproducible() -> None:
+    results = _random_results(300, seed=2)
+    first = compute_benchmark_metrics(results, bootstrap=200)
+    assert first.confidence_intervals == (
+        compute_benchmark_metrics(results, bootstrap=200).confidence_intervals
+    )
+    for name in ("pr_auc", "roc_auc", "precision", "recall"):
+        low, high = first.confidence_intervals[name]
+        assert low < getattr(first.effective_detection, name) < high
+    low, high = first.confidence_intervals["hard_negative_fpr/lookalike"]
+    assert low < first.hard_negative_fpr_by_tag["lookalike"] < high
+
+
+@pytest.mark.parametrize("truth", list(GroundTruthState))
+def test_single_class_data_reports_undefined_ranking_metrics(truth: GroundTruthState) -> None:
+    results = [_make_result(f"x{i}", truth, VerdictStatus.SENSITIVE, 0.7) for i in range(5)]
+    metrics = compute_benchmark_metrics(results)
+    assert metrics.effective_detection.pr_auc is None
+    assert metrics.effective_detection.recall_at_precision_999 is None
+    assert set(metrics.strict_taxonomy.per_category_pr_auc.values()) <= {None}
+    if truth == GroundTruthState.SENSITIVE:
+        assert metrics.effective_detection.recall == 1.0
+
+
+def test_only_taxonomy_categories_are_scored() -> None:
+    flagged = CascadeResult(
+        sample_id="x",
+        media_sha256="a" * 64,
+        ground_truth=GroundTruthState.SENSITIVE,
+        true_categories=["GRAPHIC_VIOLENCE"],
+        verdict=VerdictStatus.SENSITIVE,
+        risk_score=0.95,
+        predicted_categories=["SENSITIVE"],
+        triggered_stage="CLASSIFIER",
+        latency_ms=1.0,
+    )
+    strict = compute_benchmark_metrics([flagged], category_ids=["GRAPHIC_VIOLENCE"]).strict_taxonomy
+    assert set(strict.per_category_pr_auc) == {"GRAPHIC_VIOLENCE"}
+    assert strict.binary_f1 == 1.0
+    assert strict.micro_f1 == 0.0
