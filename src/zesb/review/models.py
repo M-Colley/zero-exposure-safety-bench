@@ -11,6 +11,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+from zlib import crc32
 
 import cv2
 import numpy as np
@@ -36,7 +37,7 @@ CHECKPOINTS = {
     "resnet18": "microsoft/resnet-18",
     "clip": "openai/clip-vit-base-patch32",
     "tipsv2": "google/tipsv2-b14",
-    "qwen3.5": "Qwen/Qwen3.5-0.8B",
+    "qwen3.5": "Qwen/Qwen3.5-9B",
     "qwen3.8": "Qwen/Qwen3.8-27B",
     "embeddinggemma2": "google/embeddinggemma-2",
 }
@@ -272,7 +273,8 @@ class VisionLanguageChooser:
     """Vision-language model that answers a multiple-choice question about each photo.
 
     Every label is assigned one letter. The probabilities are the softmax over the
-    next-token logits of these letters, so one forward pass scores all labels.
+    next-token logits of these letters, so one forward pass scores all labels. Small models
+    prefer early options, so the order of the labels changes from photo to photo.
     """
 
     def __init__(self, checkpoint: str, labels: LabelSet) -> None:
@@ -284,15 +286,12 @@ class VisionLanguageChooser:
         self.model = AutoModelForImageTextToText.from_pretrained(name, dtype="auto").eval()
         self.model.to(self.device)
         self.processor = AutoProcessor.from_pretrained(name)
+        self.names = [label.name for label in labels.labels]
         letters = string.ascii_uppercase + string.ascii_lowercase
-        if len(labels.labels) > len(letters):
+        if len(self.names) > len(letters):
             raise SafeError(f"At most {len(letters)} labels fit into one multiple-choice question")
-        options = "\n".join(
-            f"{letter}. {label.name}" for letter, label in zip(letters, labels.labels, strict=False)
-        )
-        self.question = f"Which option does the photo show?\n{options}\nAnswer with one letter."
-        encode = self.processor.tokenizer.encode
-        self.letter_ids = [encode(letter)[0] for letter in letters[: len(labels.labels)]]
+        self.letters = letters[: len(self.names)]
+        self.letter_ids = [self.processor.tokenizer.encode(letter)[0] for letter in self.letters]
 
     def score(self, items: Sequence[Item], media_dir: Path, cache: Path) -> Array:
         """Label probabilities of all items; finished items are stored and not scored again."""
@@ -303,18 +302,23 @@ class VisionLanguageChooser:
         cache.parent.mkdir(parents=True, exist_ok=True)
         missing = [item for item in items if item.item_id not in known]
         for number, item in enumerate(missing, start=1):
-            known[item.item_id] = self.probabilities(read_rgb(media_dir / item.file))
+            order = np.random.default_rng(crc32(item.item_id.encode())).permutation(len(self.names))
+            known[item.item_id] = self.probabilities(read_rgb(media_dir / item.file), order)
             if number % 500 == 0 or number == len(missing):
                 np.savez(cache, item_ids=list(known), probabilities=np.stack(list(known.values())))
         return np.stack([known[item.item_id] for item in items])
 
-    def probabilities(self, image: ImageArray) -> Array:
-        """Label probabilities of one photo."""
+    def probabilities(self, image: ImageArray, order: NDArray[np.int64]) -> Array:
+        """Label probabilities of one photo when the labels are offered in the given order."""
         from PIL import Image
 
+        options = "\n".join(
+            f"{letter}. {self.names[i]}" for letter, i in zip(self.letters, order, strict=True)
+        )
+        question = f"Which option does the photo show?\n{options}\nAnswer with one letter."
         content = [
             {"type": "image", "image": Image.fromarray(image)},
-            {"type": "text", "text": self.question},
+            {"type": "text", "text": question},
         ]
         inputs = self.processor.apply_chat_template(
             [{"role": "user", "content": content}],
@@ -326,4 +330,6 @@ class VisionLanguageChooser:
         ).to(self.device)
         with self.torch.inference_mode():
             logits = self.model(**inputs, logits_to_keep=1).logits[0, -1, self.letter_ids]
-        return np.asarray(softmax(np.asarray(logits.float().cpu())[None])[0])
+        result = np.empty(len(order), dtype=np.float32)
+        result[order] = softmax(np.asarray(logits.float().cpu())[None])[0]
+        return result

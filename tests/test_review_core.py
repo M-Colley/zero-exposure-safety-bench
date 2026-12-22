@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import string
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import cv2
@@ -32,7 +34,7 @@ from zesb.review.masking import (
     fit_scale,
     label_map,
 )
-from zesb.review.models import calibrate_masks, softmax
+from zesb.review.models import VisionLanguageChooser, calibrate_masks, softmax
 from zesb.review.sampling import ItemPool, cell_counts, cell_of
 from zesb.review.sheets import apply_audit, write_audit
 from zesb.review.simulate import Reviewer
@@ -214,6 +216,44 @@ def test_segmentation_resumes_and_never_mixes_two_models(
     assert sorted(p.stem for p in (tmp_path / "segments").glob("*.png")) == ["1", "2", "3"]
     with pytest.raises(SafeError, match="another model"):
         segment(tmp_path, "sam2", labels, limit=None)
+
+
+def test_question_changes_the_order_of_the_labels_but_not_of_the_result(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    chooser = VisionLanguageChooser.__new__(VisionLanguageChooser)
+    chooser.torch, chooser.device = torch, "cpu"
+    chooser.names = [label.name for label in FOOD.labels]
+    chooser.letters = (string.ascii_uppercase + string.ascii_lowercase)[: len(chooser.names)]
+    chooser.letter_ids = list(range(len(chooser.names)))
+    answers: list[int] = []
+
+    class Inputs(dict[str, Any]):
+        def to(self, _: str) -> Inputs:
+            return self
+
+    def template(messages: list[dict[str, Any]], **options: Any) -> Inputs:
+        assert options["enable_thinking"] is False
+        lines = messages[0]["content"][1]["text"].splitlines()
+        answers.append(next(n for n, line in enumerate(lines[1:]) if line.endswith(". Pho")))
+        return Inputs()
+
+    def model(logits_to_keep: int) -> Any:
+        logits = torch.zeros(1, logits_to_keep, len(chooser.names))
+        logits[0, -1, answers[-1]] = 9.0
+        return SimpleNamespace(logits=logits)
+
+    chooser.processor, chooser.model = SimpleNamespace(apply_chat_template=template), model
+    Image.fromarray(PHOTO).save(tmp_path / "photo.png")
+    items = [
+        Item(item_id=str(n), file="photo.png", label="pho", source="food101", split="pool")
+        for n in range(6)
+    ]
+    scores = chooser.score(items, tmp_path, tmp_path / "scores.npz")
+    assert len(set(answers)) > 1
+    assert [FOOD.ids[int(row.argmax())] for row in scores] == ["pho"] * 6
+    assert np.allclose(scores.sum(axis=1), 1.0)
+    chooser.score(items, tmp_path, tmp_path / "scores.npz")
+    assert len(answers) == 6
 
 
 def test_unmasked_style_returns_the_photo_with_full_detail() -> None:

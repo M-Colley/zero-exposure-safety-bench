@@ -239,7 +239,7 @@ uv sync --extra models   # adds the image models; use a machine with a GPU
 uv run zesb review prepare --food101 food-101 --uecfood256 UECFOOD256 --out data
 uv run zesb review advise --data data --model tipsv2 --method names        # benchmark only
 uv run zesb review advise --data data --model qwen3.8 --method question    # benchmark only
-uv run zesb review advise --data data --model qwen3.5 --method question --study-accuracy 0.8
+uv run zesb review advise --data data --model resnet18 --study-accuracy 0.8  # advice in the study
 uv run zesb review segment --data data                                  # SAM 3; --model sam2 for SAM 2.1
 uv run zesb review calibrate --data data --model tipsv2
 uv run zesb review audit --data data --out audit                        # two people rate audit/index.html
@@ -259,8 +259,11 @@ The defaults are the newest open models that load without code from the model re
 | | `sam2` | SAM 2.1 Large | September 2024 | Apache-2.0 |
 | Label names, trained head, strength scale | `tipsv2` | TIPSv2 B/14 | April 2026 | Apache-2.0 |
 | Question about each photo | `qwen3.8` | Qwen3.8 27B (56 GB) | August 2026 | Apache-2.0 |
-| | `qwen3.5` | Qwen3.5 0.8B (2 GB) | February 2026 | Apache-2.0 |
+| | `qwen3.5` | Qwen3.5 9B (19 GB) | February 2026 | Apache-2.0 |
 | Feedback loop | `embeddinggemma2` | EmbeddingGemma 2 | September 2026 | Apache-2.0 |
+| Advice in the study | `resnet18` | ResNet-18 | 2015 | Apache-2.0 |
+
+The advice in the study comes from an old model on purpose. A reliance study needs wrong advice, and current models make too few errors on photos of food.
 
 By default, both segmentation models segment everything in a photo. With the list `objects` in the label set, SAM 3 segments only the named objects, for example weapons. Its license excludes activities under ITAR and end uses that trade controls prohibit, for example military, nuclear, and espionage purposes. SAM 2.1 has no such terms.
 
