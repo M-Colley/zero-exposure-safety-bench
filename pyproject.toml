@@ -56,7 +56,7 @@ models = [
     "uvicorn>=0.38",
 ]
 # Ensembles for the feedback loop simulation.
-automl = ["autogluon.tabular>=1.6 ; python_version < '3.14'"]
+automl = ["autogluon.tabular[lightgbm]>=1.6 ; python_version < '3.14'"]
 linux-vpdq = ["vpdq>=0.2.5 ; sys_platform == 'linux'"]
 
 [project.scripts]
