@@ -202,13 +202,15 @@ def test_segmentation_resumes_and_never_mixes_two_models(
         Image.fromarray(PHOTO).save(media / item.file)
 
     def load(model: str, objects: list[str]) -> Any:
-        assert objects == FOOD.objects != []
+        assert objects == FOOD.objects
         return lambda rgb: calls.append(model) or fallback_segments(rgb)
 
     monkeypatch.setattr("zesb.review.masking.load_segmenter", load)
     segment(tmp_path, "sam3", labels, limit=1)
-    segment(tmp_path, "sam3", labels, limit=None)
+    segment(tmp_path, "sam3", labels, limit=None, preview=tmp_path / "preview.jpg")
     assert calls == ["sam3"] * 3
+    with Image.open(tmp_path / "preview.jpg") as preview:
+        assert preview.size == (1024, 3 * 512)
     assert sorted(p.stem for p in (tmp_path / "segments").glob("*.png")) == ["1", "2", "3"]
     with pytest.raises(SafeError, match="another model"):
         segment(tmp_path, "sam2", labels, limit=None)

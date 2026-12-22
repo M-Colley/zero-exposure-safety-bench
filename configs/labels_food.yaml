@@ -6,7 +6,6 @@
 name: food_targets
 version: "1.0"
 prompt: "a photo of {}, a type of food."
-objects: [food, plate, bowl, cup, cutlery, hand]  # shown as separate areas in silhouettes (SAM 3)
 labels:
   - {id: apple_pie, name: Apple pie, target: true, uecfood256: 162}
   - {id: cheesecake, name: Cheesecake, target: true, uecfood256: 119}

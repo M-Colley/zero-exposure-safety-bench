@@ -262,7 +262,7 @@ The defaults are the newest open models that load without code from the model re
 | | `qwen3.5` | Qwen3.5 0.8B (2 GB) | February 2026 | Apache-2.0 |
 | Feedback loop | `embeddinggemma2` | EmbeddingGemma 2 | September 2026 | Apache-2.0 |
 
-SAM 3 segments the objects that the label set lists under `objects`. Its license excludes activities under ITAR and end uses that trade controls prohibit, for example military, nuclear, and espionage purposes. SAM 2.1 segments everything in a photo and has no such terms.
+By default, both segmentation models segment everything in a photo. With the list `objects` in the label set, SAM 3 segments only the named objects, for example weapons. Its license excludes activities under ITAR and end uses that trade controls prohibit, for example military, nuclear, and espionage purposes. SAM 2.1 has no such terms.
 
 The audit is needed because photos with wrong AI decisions include photos with wrong dataset labels. Raters see both names in random order and do not learn which one the AI gave.
 

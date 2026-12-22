@@ -154,12 +154,17 @@ def segment(
     limit: Annotated[
         int | None, typer.Option("--limit", min=1, help="Stop after this number of photos.")
     ] = None,
+    preview: Annotated[
+        Path | None,
+        typer.Option("--preview", help="JPEG with ten photos next to their silhouettes."),
+    ] = None,
 ) -> None:
     """Segment all photos outside the training split for the silhouette style."""
     import cv2
 
     from zesb.review.masking import SEGMENTERS, load_segmenter
-    from zesb.review.models import read_rgb
+    from zesb.review.models import read_rgb, read_segments
+    from zesb.review.sheets import write_preview
 
     folder, objects = data / "segments", LabelSet.load(labels).objects
     source, method = folder / "source.json", {"model": SEGMENTERS.get(model, model)}
@@ -173,7 +178,10 @@ def segment(
     photos = [(data / "media" / i.file, folder / f"{i.item_id}.png") for i in items]
     for photo, path in [(p, s) for p, s in photos if not s.exists()][:limit]:
         path.write_bytes(cv2.imencode(".png", segmenter(read_rgb(photo)))[1].tobytes())
-    typer.echo(f"{sum(path.exists() for _, path in photos)} of {len(photos)} photos segmented")
+    done = [(photo, path) for photo, path in photos if path.exists()]
+    typer.echo(f"{len(done)} of {len(photos)} photos segmented")
+    if preview is not None:
+        write_preview([(read_rgb(p), read_segments(s)) for p, s in done[:10]], preview)
 
 
 @app.command()

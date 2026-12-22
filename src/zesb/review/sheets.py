@@ -1,4 +1,4 @@
-"""Static pages: a blind check of the AI errors and example material for interviews."""
+"""Static pages: a blind check of the AI errors and example material."""
 
 from __future__ import annotations
 
@@ -16,11 +16,32 @@ import cv2
 import numpy as np
 
 from zesb.review.advice import Advice
-from zesb.review.items import Item, LabelSet
-from zesb.review.masking import MASKED_STYLES, MaskScale, MaskStyle, fallback_segments
+from zesb.review.items import MAX_SIDE, Item, LabelSet
+from zesb.review.masking import (
+    MASKED_STYLES,
+    RAW_RANGE,
+    ImageArray,
+    MaskScale,
+    MaskStyle,
+    Segments,
+    apply_raw,
+    fallback_segments,
+)
 from zesb.review.models import read_rgb, read_segments
 from zesb.review.sampling import Cell, cell_of
 from zesb.schemas import SafeError
+
+
+def write_preview(photos: Sequence[tuple[ImageArray, Segments]], out: Path) -> None:
+    """JPEG with photos next to their finest silhouettes, to judge a segmentation by eye."""
+    sheet = np.full((MAX_SIDE * len(photos), MAX_SIDE * 2, 3), 255, dtype=np.uint8)
+    for number, (rgb, segments) in enumerate(photos):
+        masked = apply_raw(rgb, MaskStyle.SILHOUETTE, RAW_RANGE[MaskStyle.SILHOUETTE][0], segments)
+        for column, image in enumerate((rgb, masked)):
+            top, left = number * MAX_SIDE, column * MAX_SIDE
+            sheet[top : top + image.shape[0], left : left + image.shape[1]] = image
+    encoded = cv2.imencode(".jpg", cv2.cvtColor(sheet, cv2.COLOR_RGB2BGR))[1]
+    out.write_bytes(encoded.tobytes())
 
 
 def write_audit(

@@ -37,7 +37,8 @@ class Label(BaseModel):
 class LabelSet(BaseModel):
     """Closed set of labels with the fixed rule that maps each label to a decision.
 
-    ``objects`` lists short noun phrases. SAM 3 segments everything that matches one of them.
+    ``objects`` lists short noun phrases, for example "weapon". SAM 3 then segments only what
+    matches one of them. Without the list, it segments everything.
     """
 
     model_config = STRICT

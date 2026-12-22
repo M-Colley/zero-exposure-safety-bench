@@ -248,16 +248,17 @@ SEGMENTERS = {"sam3": "facebook/sam3", "sam2": "facebook/sam2.1-hiera-large"}
 
 
 def load_segmenter(model: str, objects: Sequence[str]) -> Callable[[ImageArray], Segments]:
-    """SAM 3 finds the ``objects`` of the label set. Other models segment everything."""
+    """Segmenter of everything in a photo or, for SAM 3, of the ``objects`` in the label set."""
     from transformers import AutoConfig
 
     checkpoint = SEGMENTERS.get(model, model)
     try:
-        if not AutoConfig.from_pretrained(checkpoint).model_type.startswith("sam3"):
-            return GridSegmenter(checkpoint)
-        if not objects:
-            raise SafeError("SAM 3 needs the list 'objects' in the label set")
-        return ObjectSegmenter(checkpoint, objects)
+        kind = AutoConfig.from_pretrained(checkpoint).model_type
+        if objects and kind.startswith("sam3"):
+            return ObjectSegmenter(checkpoint, objects)
+        if kind == "sam3":
+            raise SafeError("This checkpoint needs the list 'objects' in the label set")
+        return GridSegmenter(checkpoint)
     except OSError as exc:
         if "gated repo" not in str(exc):
             raise
@@ -307,7 +308,7 @@ class ObjectSegmenter:
 
 
 class GridSegmenter:
-    """Masks of everything in a photo, from SAM 2.1 with a grid of points."""
+    """Masks of everything in a photo, from SAM 3 or SAM 2.1 with a grid of points."""
 
     def __init__(self, checkpoint: str, points: int = 16) -> None:
         import torch
@@ -322,6 +323,12 @@ class GridSegmenter:
         """Label map of the photo."""
         from PIL import Image
 
-        found = self.pipe(Image.fromarray(rgb), points_per_crop=self.points, points_per_batch=64)
+        found = self.pipe(
+            Image.fromarray(rgb),
+            points_per_batch=64,
+            points_per_crop=self.points,
+            pred_iou_thresh=0.7,  # The usual limits (0.88 and 0.95) drop most dishes
+            stability_score_thresh=0.8,
+        )
         masks = (np.asarray(mask, dtype=bool) for mask in found["masks"])
         return label_map(masks, (rgb.shape[0], rgb.shape[1]))
