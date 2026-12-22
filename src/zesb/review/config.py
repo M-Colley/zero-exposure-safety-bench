@@ -16,14 +16,19 @@ Unit = Field(ge=0.0, le=1.0)
 
 
 class Setup(BaseModel):
-    """One configuration of the review interface."""
+    """One configuration of the review interface.
+
+    ``show_advice: false`` with ``reveal_cost: null`` (no original available) measures what people
+    see in the masked photo alone.
+    """
 
     model_config = STRICT
 
     style: MaskStyle
     strength: float = Field(default=0.0, ge=0.0, le=1.0)
     show_uncertainty: bool = False
-    reveal_cost: int = Field(default=0, ge=0)
+    reveal_cost: int | None = Field(default=0, ge=0)
+    show_advice: bool = True
 
 
 class Points(BaseModel):
@@ -193,7 +198,7 @@ class StudyConfig(BaseModel):
     seed: int
     labels: Path
     data: Path
-    texts: Path
+    texts: list[Path] = Field(min_length=1)
     email_domains: list[str] = Field(min_length=1)
     blocked_domains: list[str] = Field(default_factory=list)
     points: Points = Points()
@@ -207,6 +212,8 @@ class StudyConfig(BaseModel):
     def load(cls, path: Path) -> StudyConfig:
         """Read a study from YAML. Relative paths start at the folder of the file.
 
+        ``texts`` is a folder or a list of folders. The first folder that has a file provides it.
+
         ``extends: study.yaml`` takes all settings from another file in the same folder, so that
         a variant such as a pilot only lists its differences.
         """
@@ -214,8 +221,10 @@ class StudyConfig(BaseModel):
             raw = yaml.safe_load(path.read_text(encoding="utf-8"))
             if base := raw.pop("extends", None):
                 raw = _merged(yaml.safe_load((path.parent / base).read_text(encoding="utf-8")), raw)
-            for key in ("labels", "data", "texts"):
+            for key in ("labels", "data"):
                 raw[key] = path.parent / raw[key]
+            texts = raw["texts"]
+            raw["texts"] = [path.parent / t for t in ([texts] if isinstance(texts, str) else texts)]
             return cls.model_validate(raw)
         except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
             raise SafeError(f"Invalid study configuration: {exc}") from None

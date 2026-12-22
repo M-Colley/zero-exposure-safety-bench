@@ -86,7 +86,7 @@ var jsPsychReview = (() => {
       left.append(frame, actions);
 
       let reveal = null;
-      if (block.style !== "none") {
+      if (block.style !== "none" && block.reveal_cost !== null) {
         reveal = button(`Show original (R): costs ${block.reveal_cost} points`, "reveal", true);
         const row = text("div", "", "actions");
         row.append(reveal);
@@ -95,7 +95,8 @@ var jsPsychReview = (() => {
 
       const right = document.createElement("div");
       // The target list comes first, because its height does not change between trials.
-      right.append(targetPanel(block.targets), advicePanel(trial, block));
+      right.append(targetPanel(block.targets));
+      if (block.show_advice) right.append(advicePanel(trial, block));
       const feedback = text("div", "", "feedback");
       feedback.setAttribute("aria-live", "polite");
       root.append(header, left, right, feedback);

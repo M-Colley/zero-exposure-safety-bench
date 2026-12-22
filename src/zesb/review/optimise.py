@@ -106,7 +106,7 @@ class Encoder:
                     self.styles.index(s.style),
                     float(s.show_uncertainty),
                     s.strength,
-                    s.reveal_cost / self.max_cost,
+                    (s.reveal_cost or 0) / self.max_cost,
                 ]
                 for s in setups
             ],

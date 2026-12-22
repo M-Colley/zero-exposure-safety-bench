@@ -183,7 +183,9 @@ class Engine:
     # Content
 
     def _read(self, name: str) -> str:
-        return (self.config.texts / name).read_text(encoding="utf-8")
+        paths = [folder / name for folder in self.config.texts]
+        path = next((p for p in paths if p.is_file()), paths[-1])
+        return path.read_text(encoding="utf-8")
 
     def _text(self, step: str, final: bool = False, **values: Any) -> dict[str, Any]:
         targets = ", ".join(label.name for label in self.labels.labels if label.target)
@@ -252,6 +254,7 @@ class Engine:
             "practice": row["phase"] == "practice",
             "style": setup.style.value,
             "reveal_cost": setup.reveal_cost,
+            "show_advice": setup.show_advice,
             "show_uncertainty": setup.show_uncertainty,
             "points": self.config.points.model_dump(),
             "targets": [label.name for label in self.labels.labels if label.target],
@@ -273,10 +276,11 @@ class Engine:
         view: dict[str, Any] = {
             "token": trial["token"],
             "number": trial["trial"] + 1,
-            "advice": named(advice.advised_label),
             "revealed": trial["revealed_at"] is not None,
         }
-        if setup.show_uncertainty:
+        if setup.show_advice:
+            view["advice"] = named(advice.advised_label)
+        if setup.show_advice and setup.show_uncertainty:
             view["uncertain"] = advice.uncertain
             view["plausible"] = [named(label) for label in advice.plausible[1:]]
         return view
@@ -321,10 +325,10 @@ class Engine:
 
     def _plan(self, code: str, step: Step) -> tuple[str, str, Setup, BlockPlan]:
         if step.block == 100:
-            return "practice", "practice", PRACTICE, self.config.practice
+            return "practice", "practice", self._plain(PRACTICE), self.config.practice
         if step.session == 1:
             if step.block == 0:
-                return "baseline", "unmasked", UNMASKED, self.config.session_1.block
+                return "baseline", "unmasked", self._plain(UNMASKED), self.config.session_1.block
             person = self.store.participant(code)
             if fixed := self.config.session_1.fixed:
                 setup = fixed[(step.block - 1 + person["number"]) % len(fixed)]
@@ -345,6 +349,15 @@ class Engine:
             condition,
             self.setup_for(code, condition),
             self.config.session_2.phases[half],
+        )
+
+    def _plain(self, setup: Setup) -> Setup:
+        """Practice and baseline have neither advice nor originals if no fixed setup has advice."""
+        fixed = self.config.session_1.fixed
+        if not fixed or any(s.show_advice for s in fixed):
+            return setup
+        return setup.model_copy(
+            update={"show_advice": False, "show_uncertainty": False, "reveal_cost": None}
         )
 
     def setup_for(self, code: str, condition: str) -> Setup:
@@ -414,7 +427,16 @@ class Engine:
 
     def reveal(self, code: str, token: str, time_ms: float) -> None:
         """Register that the participant asks for the original photo."""
-        self._open_trial(code, token)
+        trial = self._open_trial(code, token)
+        block = self.store.one(
+            "SELECT setup FROM blocks WHERE code=? AND session=? AND block=?",
+            code,
+            trial["session"],
+            trial["block"],
+        )
+        assert block is not None
+        if Setup.model_validate_json(block["setup"]).reveal_cost is None:
+            raise SafeError("Originals are not available in this block")
         self.store.reveal(token, _milliseconds(time_ms))
 
     def answer(

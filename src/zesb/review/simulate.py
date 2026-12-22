@@ -63,8 +63,8 @@ class Reviewer:
         """Decision, time of the reveal in ms if there was one, and decision time in ms."""
         correct_advice = advised_flag == target
         noise = float(self.rng.normal())
-        ascribed = self.right / (self.right + self.wrong)
-        if setup.show_uncertainty:
+        ascribed = self.right / (self.right + self.wrong) if setup.show_advice else 0.5
+        if setup.show_advice and setup.show_uncertainty:
             ascribed = min(ascribed, 0.6) if uncertain else 0.5 + 0.5 * (2 * ascribed - 1) ** 0.7
         prior = math.log(ascribed / (1 - ascribed)) * (1 if advised_flag else -1)
 
@@ -77,7 +77,7 @@ class Reviewer:
         seconds = math.exp(self.log_seconds + 0.5 * (1 - abs(2 * belief - 1))) * (block + 1) ** -0.1
         seconds *= math.exp(float(self.rng.normal(0.0, 0.35)))
         revealed = None
-        if setup.style is not MaskStyle.NONE:
+        if setup.style is not MaskStyle.NONE and setup.reveal_cost is not None:
             after = 0.95 * self.points.correct + 0.05 * self.points.miss
             if after - setup.reveal_cost > self._value(belief):
                 revealed = 600.0 * seconds
@@ -92,6 +92,8 @@ class Reviewer:
         if self.rng.random() < self.lapse:
             flagged = not flagged
 
+        if not setup.show_advice:
+            return flagged, revealed, 1000.0 * seconds
         # The reviewer learns about the AI only as far as the photo itself is informative.
         own = _logistic(llr if advised_flag else -llr)
         weight = (2 * own - 1) ** 2

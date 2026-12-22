@@ -253,6 +253,8 @@ uv run zesb review loop --data data --model qwen3-vl-embedding --export export -
 
 The audit is needed because photos with wrong AI decisions include photos with wrong dataset labels. Raters see both names in random order and do not learn which one the AI gave.
 
+A classifier reads line drawings worse than people do, so its strength scale is a starting point. Fixed setups with `show_advice: false` and `reveal_cost: null` measure what people recognize in masked photos. `zesb review rescale` turns their accuracy into the strength scale.
+
 `docker build --target review -t zesb-review .` builds an offline container of this part. Your own material works in the same way: provide `items.jsonl`, `advice.jsonl`, a label set, and a study configuration as created by `zesb review demo`.
 
 ### Data licenses

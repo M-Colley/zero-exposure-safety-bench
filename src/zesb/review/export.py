@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -11,9 +12,12 @@ from typing import Any
 
 import numpy as np
 
+from zesb.review.config import Setup
 from zesb.review.engine import Engine
+from zesb.review.masking import MaskScale, MaskStyle, fit_scale
 from zesb.review.optimise import REFERENCE, Selection
-from zesb.review.store import IdentityStore
+from zesb.review.store import IdentityStore, StudyStore
+from zesb.schemas import SafeError
 
 
 def _write(path: Path, rows: Iterable[dict[str, Any]], delimiter: str = ",") -> int:
@@ -165,6 +169,43 @@ def export_study(engine: Engine, out: Path) -> dict[str, int]:
         ),
         "setups": _write(out / "setups.csv", frozen),
     }
+
+
+def people_scale(store: StudyStore, used: MaskScale) -> tuple[MaskScale, list[dict[str, Any]]]:
+    """Strength scale from decisions of people without AI advice, and the accuracy behind it.
+
+    ``used`` is the scale with which the photos were masked. A classifier reads line drawings
+    worse than people do, so its scale is only a starting point.
+    """
+    cells: defaultdict[tuple[MaskStyle, float], list[int]] = defaultdict(list)
+    for row in store.all(
+        "SELECT t.correct, b.setup FROM trials t JOIN blocks b USING(code, session, block) "
+        "WHERE b.phase != 'practice' AND t.answered_at IS NOT NULL"
+    ):
+        setup = Setup.model_validate_json(row["setup"])
+        if not setup.show_advice:
+            cells[setup.style, setup.strength].append(row["correct"])
+    if (MaskStyle.NONE, 0.0) not in cells or len(cells) < 3:
+        raise SafeError("There are no decisions without AI advice for the unmasked and masked view")
+    unmasked = float(np.mean(cells.pop((MaskStyle.NONE, 0.0))))
+    raw_grid, accuracy = {}, {}
+    for style in dict.fromkeys(style for style, _ in cells):
+        strengths = sorted(s for other, s in cells if other is style)
+        raw_grid[style] = np.array([used.raw_value(style, s) for s in strengths])
+        accuracy[style] = np.array([np.mean(cells[style, s]) for s in strengths])
+    scale = fit_scale("people", raw_grid, accuracy, unmasked_accuracy=unmasked, chance=0.5)
+    rows = [
+        {
+            "style": style.value,
+            "strength": strength,
+            "decisions": len(correct),
+            "accuracy": float(np.mean(correct)),
+            "unmasked_accuracy": unmasked,
+            "classifier_detail": used.visible_detail(style, strength),
+        }
+        for (style, strength), correct in sorted(cells.items())
+    ]
+    return scale, rows
 
 
 def waiting_rows(engine: Engine, identity: IdentityStore) -> list[dict[str, Any]]:

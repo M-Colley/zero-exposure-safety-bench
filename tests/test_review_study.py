@@ -23,11 +23,12 @@ from zesb.review.cli import probes, simulate_study
 from zesb.review.config import Setup, StudyConfig
 from zesb.review.demo import create_demo
 from zesb.review.engine import CONDITIONS, WILLIAMS_SQUARE, Engine, open_engine
-from zesb.review.export import export_study, payment_rows, waiting_rows
+from zesb.review.export import export_study, payment_rows, people_scale, waiting_rows
 from zesb.review.feedback import observed_rates
 from zesb.review.masking import MASKED_STYLES, MaskStyle
 from zesb.review.optimise import BlockResult, GroupModel, initial_setups, propose
 from zesb.review.server import create_app, normalise_email
+from zesb.review.simulate import SimulatedParticipant
 from zesb.review.store import CODES_PER_MINUTE, PLACE_RESERVED, IdentityStore, now
 from zesb.schemas import SafeError
 
@@ -173,6 +174,44 @@ def test_fixed_setups_replace_the_optimiser_in_rotated_order(
     path.write_text(yaml.safe_dump(changes), encoding="utf-8")
     with pytest.raises(SafeError, match="one setup per block"):
         StudyConfig.load(path)
+
+
+def test_people_without_advice_yield_a_new_mask_scale(demo_config: Path, tmp_path: Path) -> None:
+    fixed = [
+        {"style": style.value, "strength": s, "show_advice": False, "reveal_cost": None}
+        for style in MASKED_STYLES
+        for s in (0.0, 0.5, 1.0)
+    ]
+    own = demo_config.with_name("texts_masks")
+    own.mkdir(exist_ok=True)
+    (own / "intro_1.md").write_text("# Only photos", encoding="utf-8")
+    path = demo_config.with_name("masks.yaml")
+    changes = {
+        "extends": demo_config.name,
+        "texts": ["texts_masks", "texts"],
+        "session_1": {"blocks": 12, "fixed": fixed},
+        "session_2": {"phases": [{"trials": 10, "ai_accuracy": 1.0, "source": "demo"}]},
+    }
+    path.write_text(yaml.safe_dump(changes), encoding="utf-8")
+    site = Site(path, tmp_path)
+    client, screen = _start(site)
+    assert screen["screen"] == "block" and not screen["show_advice"]
+    assert "Only photos" in site.engine._text("intro_1")["html"]
+    assert all("advice" not in t and "plausible" not in t for t in screen["trials"])
+    request = {"token": screen["trials"][0]["token"], "time_ms": 5}
+    assert client.post("/api/reveal", json=request).status_code == 400
+
+    for number in range(6):
+        person = SimulatedParticipant(
+            TestClient(site.app), site.engine, site.identity, f"p{number}@example.org", number
+        )
+        assert person.run() == "wait"
+    used = site.engine.scale
+    scale, rows = people_scale(site.engine.store, used)
+    assert scale.proxy == "people" and len(rows) == 12
+    assert sum(row["decisions"] for row in rows) == 6 * 12 * 10
+    for style in MASKED_STYLES:
+        assert scale.detail[style] == sorted(scale.detail[style], reverse=True)
 
 
 # Trials

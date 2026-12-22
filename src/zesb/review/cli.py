@@ -36,6 +36,13 @@ def _json(path: Path, content: Any) -> None:
     path.write_text(json.dumps(content, indent=1) + "\n", encoding="utf-8")
 
 
+def _print_table(rows: list[dict[str, Any]]) -> None:
+    if rows:
+        writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 class Method(StrEnum):
     """How a model turns a photo into label probabilities."""
 
@@ -181,8 +188,28 @@ def calibrate(
         segments_dir=segments if segments.exists() else None,
     )
     scale.save(data / "mask_scale.json")
+    (data / "mask_scale_classifier.json").unlink(missing_ok=True)
     _json(data / "mask_calibration.json", record)
     typer.echo(f"Unmasked accuracy {record['unmasked_accuracy']:.3f}")
+    for style, (low, high) in scale.reachable.items():
+        typer.echo(f"{style.value:12s} strengths {low:.2f} to {high:.2f}")
+
+
+@app.command()
+def rescale(config: ConfigOption, instance: InstanceOption) -> None:
+    """Replace the classifier's mask scale by one from people who decided without AI advice."""
+    from zesb.review.config import StudyConfig
+    from zesb.review.export import people_scale
+    from zesb.review.masking import MaskScale
+    from zesb.review.store import StudyStore
+
+    data = StudyConfig.load(config).data
+    original = data / "mask_scale_classifier.json"
+    if not original.exists():
+        (data / "mask_scale.json").rename(original)
+    scale, rows = people_scale(StudyStore(instance / "study.sqlite"), MaskScale.load(original))
+    scale.save(data / "mask_scale.json")
+    _print_table(rows)
     for style, (low, high) in scale.reachable.items():
         typer.echo(f"{style.value:12s} strengths {low:.2f} to {high:.2f}")
 
@@ -357,13 +384,6 @@ def export(
     engine, _ = _open(config, instance)
     for name, rows in export_study(engine, out).items():
         typer.echo(f"{rows:7d}  {name}.csv")
-
-
-def _print_table(rows: list[dict[str, Any]]) -> None:
-    if rows:
-        writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
 
 
 @app.command()

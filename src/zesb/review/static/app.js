@@ -70,15 +70,16 @@ async function showBlock(screen) {
     trial.photo = await photo(`/api/photo/${trial.token}`);
     if (trial.revealed) trial.original = await photo(`/api/original/${trial.token}`);
   }));
+  const revealable = screen.style !== "none" && screen.reveal_cost !== null;
   const lines = [STYLES[screen.style]];
-  if (screen.style !== "none") lines.push(`Showing an original costs ${screen.reveal_cost} points.`);
-  lines.push(screen.show_uncertainty
-    ? "The AI also lists other plausible answers and marks uncertain advice."
-    : "The AI gives one answer.");
+  if (revealable) lines.push(`Showing an original costs ${screen.reveal_cost} points.`);
+  if (!screen.show_advice) lines.push("There is no AI advice in this block.");
+  else if (screen.show_uncertainty) lines.push("The AI also lists other plausible answers and marks uncertain advice.");
+  else lines.push("The AI gives one answer.");
   await run([{
     type: jsPsychHtmlButtonResponse, choices: ["Start"],
     stimulus: page(`<h1>${screen.practice ? "Practice" : `Block ${screen.position} of ${screen.blocks}`}</h1>
-      <p>${lines.join("</p><p>")}</p><p>${screen.total} photos. Keys: F to flag, J to not flag${screen.style === "none" ? "" : ", R to show the original"}.</p>`),
+      <p>${lines.join("</p><p>")}</p><p>${screen.total} photos. Keys: F to flag, J to not flag${revealable ? ", R to show the original" : ""}.</p>`),
   }]);
   await loading;
   const onReveal = async (trial, time) => {
