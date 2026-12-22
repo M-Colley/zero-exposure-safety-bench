@@ -155,12 +155,13 @@ def test_paid_places_are_limited_and_unused_places_become_free(
 def test_fixed_setups_replace_the_optimiser_in_rotated_order(
     demo_config: Path, tmp_path: Path
 ) -> None:
-    raw = yaml.safe_load(demo_config.read_text(encoding="utf-8"))
-    fixed = [{"style": style, "strength": 0.5} for style in raw["session_1"]["space"]["styles"]]
-    raw["session_1"] |= {"blocks": 4, "fixed": fixed}
+    styles = StudyConfig.load(demo_config).session_1.space.styles
+    fixed = [{"style": style.value, "strength": 0.5} for style in styles]
     path = demo_config.with_name("fixed.yaml")
-    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    changes = {"extends": demo_config.name, "session_1": {"blocks": 4, "fixed": fixed}}
+    path.write_text(yaml.safe_dump(changes), encoding="utf-8")
     engine = open_engine(path, tmp_path)
+    assert engine.config.session_2 == StudyConfig.load(demo_config).session_2
     expected = engine.config.session_1.fixed
     steps = [s for s in engine.schedule if s.session == 1 and 0 < s.block < 100]
     for number, code in enumerate(("P1", "P2")):
@@ -168,8 +169,8 @@ def test_fixed_setups_replace_the_optimiser_in_rotated_order(
         setups = [engine._plan(code, step)[2] for step in steps]
         assert setups == expected[number:] + expected[:number]
 
-    raw["session_1"]["fixed"] = fixed[:2]
-    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    changes["session_1"]["fixed"] = fixed[:2]
+    path.write_text(yaml.safe_dump(changes), encoding="utf-8")
     with pytest.raises(SafeError, match="one setup per block"):
         StudyConfig.load(path)
 

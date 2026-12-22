@@ -19,6 +19,7 @@ var jsPsychReview = (() => {
     if (className) node.className = className;
     return node;
   };
+  const SHOWN = 5; // plausible answers in the list; the rest is counted
   const decision = (flag) => (flag ? "Flag" : "Do not flag");
 
   const panel = (title, ...children) => {
@@ -35,7 +36,8 @@ var jsPsychReview = (() => {
     if (block.show_uncertainty) {
       if (trial.plausible.length) {
         const list = document.createElement("ul");
-        trial.plausible.forEach((p) => list.append(text("li", `${p.name} (${decision(p.flag).toLowerCase()})`)));
+        trial.plausible.slice(0, SHOWN).forEach((p) => list.append(text("li", `${p.name} (${decision(p.flag).toLowerCase()})`)));
+        if (trial.plausible.length > SHOWN) list.append(text("li", `and ${trial.plausible.length - SHOWN} more`));
         parts.push(text("div", "Also plausible:"), list);
       } else {
         parts.push(text("div", "No other answer is plausible."));
@@ -92,7 +94,8 @@ var jsPsychReview = (() => {
       }
 
       const right = document.createElement("div");
-      right.append(advicePanel(trial, block), targetPanel(block.targets));
+      // The target list comes first, because its height does not change between trials.
+      right.append(targetPanel(block.targets), advicePanel(trial, block));
       const feedback = text("div", "", "feedback");
       feedback.setAttribute("aria-live", "polite");
       root.append(header, left, right, feedback);

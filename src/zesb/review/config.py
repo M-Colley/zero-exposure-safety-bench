@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
@@ -152,6 +153,16 @@ class Payment(BaseModel):
         return self
 
 
+def _merged(base: dict[str, Any], changes: dict[str, Any]) -> dict[str, Any]:
+    """Base settings with changes applied key by key at every level."""
+    return base | {
+        key: _merged(base[key], value)
+        if isinstance(value, dict) and isinstance(base.get(key), dict)
+        else value
+        for key, value in changes.items()
+    }
+
+
 class StudyConfig(BaseModel):
     """A complete study."""
 
@@ -174,11 +185,17 @@ class StudyConfig(BaseModel):
 
     @classmethod
     def load(cls, path: Path) -> StudyConfig:
-        """Read a study from YAML. Relative paths start at the folder of the file."""
+        """Read a study from YAML. Relative paths start at the folder of the file.
+
+        ``extends: study.yaml`` takes all settings from another file in the same folder, so that
+        a variant such as a pilot only lists its differences.
+        """
         try:
             raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if base := raw.pop("extends", None):
+                raw = _merged(yaml.safe_load((path.parent / base).read_text(encoding="utf-8")), raw)
             for key in ("labels", "data", "texts"):
                 raw[key] = path.parent / raw[key]
             return cls.model_validate(raw)
-        except (ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
             raise SafeError(f"Invalid study configuration: {exc}") from None
