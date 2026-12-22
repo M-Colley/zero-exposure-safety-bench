@@ -20,7 +20,7 @@ from zesb.schemas import SafeError
 
 if TYPE_CHECKING:
     from zesb.review.engine import Engine
-    from zesb.review.models import Array, Embedder
+    from zesb.review.models import Array
     from zesb.review.store import IdentityStore
 
 app = typer.Typer(help="Masked review with AI advice.", no_args_is_help=True)
@@ -44,13 +44,15 @@ class Method(StrEnum):
     QUESTION = "question"
 
 
-def _features(model: str, items: list[Item], data: Path) -> tuple[Embedder, Array]:
-    """Encoder and cached embeddings of all items."""
-    from zesb.review.models import embed_items, load_embedder
+def _features(model: str, items: list[Item], data: Path) -> Array:
+    """Embeddings of all items. The model is loaded only if they are not stored yet."""
+    from zesb.review.models import CHECKPOINTS, cached_features, embed_items, load_embedder
 
-    embedder = load_embedder(model)
-    cache = data / "embeddings" / f"{embedder.checkpoint.replace('/', '_')}.npz"
-    return embedder, embed_items(embedder, items, data / "media", cache=cache)
+    cache = data / "embeddings" / f"{CHECKPOINTS.get(model, model).replace('/', '_')}.npz"
+    stored = cached_features(cache, items)
+    if stored is not None:
+        return stored
+    return embed_items(load_embedder(model), items, data / "media", cache=cache)
 
 
 def _read_advice(path: Path) -> list[Advice]:
@@ -102,7 +104,7 @@ def advise(
     ] = None,
 ) -> None:
     """Benchmark one offline model and optionally store its advice for the study."""
-    from zesb.review.models import CHECKPOINTS, VisionLanguageChooser, train_head
+    from zesb.review.models import CHECKPOINTS, VisionLanguageChooser, load_embedder, train_head
 
     label_set, items = LabelSet.load(labels), read_items(data / "items.jsonl")
     name = f"{CHECKPOINTS.get(model, model)} ({method.value})"
@@ -111,13 +113,13 @@ def advise(
         cache = data / "embeddings" / f"{CHECKPOINTS.get(model, model).replace('/', '_')}_q.npz"
         probabilities = VisionLanguageChooser(model, label_set).score(items, data / "media", cache)
     else:
-        embedder, features = _features(model, items, data)
+        features = _features(model, items, data)
         if method is Method.HEAD:
             train = np.array([item.split == "train" for item in items])
             names = [item.label for item in items if item.split == "train"]
             probabilities = train_head(features[train], names, label_set).predict_proba(features)
         else:
-            probabilities = embedder.zero_shot(features, label_set)
+            probabilities = load_embedder(model).zero_shot(features, label_set)
     advice = build_advice(items, probabilities, label_set, coverage)
     reports = [report.model_dump() for report in benchmark(name, advice)]
     path = data / "benchmark.json"
@@ -160,10 +162,10 @@ def calibrate(
     per_label: Annotated[int, typer.Option("--per-label", min=5)] = 30,
 ) -> None:
     """Measure the detail each mask setting removes and write the common strength scale."""
-    from zesb.review.models import calibrate_masks, train_head
+    from zesb.review.models import calibrate_masks, load_embedder, train_head
 
     label_set, items = LabelSet.load(labels), read_items(data / "items.jsonl")
-    embedder, features = _features(model, items, data)
+    features = _features(model, items, data)
     train = np.array([item.split == "train" for item in items])
     head = train_head(features[train], [i.label for i in items if i.split == "train"], label_set)
     sample = [
@@ -173,7 +175,7 @@ def calibrate(
     ]
     segments = data / "segments"
     scale, record = calibrate_masks(
-        embedder,
+        load_embedder(model),
         head,
         sample,
         data / "media",
@@ -431,7 +433,7 @@ def loop(
     )
 
     label_set, items = LabelSet.load(labels), read_items(data / "items.jsonl")
-    _, features = _features(model, items, data)
+    features = _features(model, items, data)
     target = np.array([int(label_set[item.label].target) for item in items])
     source = items[0].source
     train = np.array([i.split == "train" and i.source == source for i in items])

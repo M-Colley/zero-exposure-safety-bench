@@ -146,6 +146,15 @@ def softmax(logits: NDArray[Any]) -> Array:
     return np.asarray(shifted / shifted.sum(axis=1, keepdims=True), dtype=np.float32)
 
 
+def cached_features(cache: Path, items: Sequence[Item]) -> Array | None:
+    """Stored embeddings if they belong to exactly these items."""
+    if cache.exists():
+        with np.load(cache) as stored:
+            if np.array_equal(stored["item_ids"], [item.item_id for item in items]):
+                return np.asarray(stored["features"], dtype=np.float32)
+    return None
+
+
 def embed_items(
     embedder: Embedder,
     items: Sequence[Item],
@@ -154,12 +163,7 @@ def embed_items(
     transform: Transform | None = None,
     batch_size: int = 32,
 ) -> Array:
-    """Embed items in order. With ``cache`` the result is stored and reused for equal items."""
-    keys = np.array([item.item_id for item in items])
-    if cache is not None and cache.exists():
-        with np.load(cache) as stored:
-            if np.array_equal(stored["item_ids"], keys):
-                return np.asarray(stored["features"], dtype=np.float32)
+    """Embed items in order and store the result in ``cache``."""
     chunks = []
     for start in range(0, len(items), batch_size):
         batch = items[start : start + batch_size]
@@ -170,7 +174,7 @@ def embed_items(
     features = np.concatenate(chunks)
     if cache is not None:
         cache.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(cache, item_ids=keys, features=features)
+        np.savez(cache, item_ids=[item.item_id for item in items], features=features)
     return features
 
 
