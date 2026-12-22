@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import Counter
 from pathlib import Path
@@ -262,3 +263,16 @@ def test_items_with_a_wrong_name_but_right_decision_are_not_used() -> None:
     _, advice = _advice()
     mixed = [a for a in advice if a.decision_correct and not a.label_correct]
     assert mixed and all(cell_of(a) is None for a in mixed)
+
+
+def test_vendored_files_match_their_recorded_checksums() -> None:
+    folder = ROOT / "src" / "zesb" / "review" / "static" / "vendor"
+    rows = [
+        line.replace("`", "").split("|")
+        for line in (folder / "README.md").read_text(encoding="utf-8").splitlines()
+        if line.startswith("| `")
+    ]
+    recorded = {row[1].strip(): row[4].strip() for row in rows}
+    assert set(recorded) == {p.name for p in folder.iterdir()} - {"README.md", "LICENSE"}
+    for name, digest in recorded.items():
+        assert hashlib.sha256((folder / name).read_bytes()).hexdigest() == digest
