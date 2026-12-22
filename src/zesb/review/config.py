@@ -148,8 +148,9 @@ class TestSession(BaseModel):
     between the best setups of all styles that keep the accuracy within the tolerance.
 
     ``match_exposure`` gives ``standard`` the reveal cost of the group setup and the strength at
-    which the model predicts the same exposure. Without it, a difference between both setups can
-    come from the amount of detail alone.
+    which the model predicts the same exposure. All styles are then limited to the strengths that
+    the style of ``standard`` can produce, so that a match exists. Without it, a difference
+    between both setups can come from the amount of detail alone.
     """
 
     __test__ = False

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import csv
+import json
 import re
+import shutil
 from collections import Counter, defaultdict
 from datetime import timedelta
 from pathlib import Path
@@ -467,13 +469,19 @@ def test_optimisation_log_and_payments(completed: tuple[Site, Path]) -> None:
 
 
 def test_people_can_choose_their_personal_setup(demo_config: Path, tmp_path: Path) -> None:
-    path = demo_config.with_name("choice.yaml")
+    folder = shutil.copytree(demo_config.parent, tmp_path / "study")
+    path = folder / "choice.yaml"
     changes = {
         "extends": demo_config.name,
         "session_2": {"personal": "choice", "match_exposure": True},
     }
     path.write_text(yaml.safe_dump(changes), encoding="utf-8")
+    scale_file = folder / "data" / "mask_scale.json"
+    scale = json.loads(scale_file.read_text(encoding="utf-8"))
+    scale["reachable"]["blur"] = [0.0, 0.8]
+    scale_file.write_text(json.dumps(scale), encoding="utf-8")
     site = Site(path, tmp_path)
+    assert max(s.strength for s in site.engine.config.session_1.space.setups()) <= 0.8
     assert simulate_study(site.engine, site.identity, 2, seed=0)[1] == {"finished": 2}
     options = site.engine.options()
     assert len({setup.style for setup in options}) == len(options) >= 1

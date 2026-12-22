@@ -90,6 +90,9 @@ class Engine:
                     f"The style {setup.style.value} offers strengths from {low:.2f} to {high:.2f}, "
                     f"but the study uses {setup.strength:.2f}"
                 )
+        if config.session_2.match_exposure:  # a match needs strengths that the standard offers
+            low, high = limits.get(config.session_2.standard.style, (0.0, 1.0))
+            limits = {style: (max(a, low), min(b, high)) for style, (a, b) in limits.items()}
         try:
             space = config.session_1.space.within(limits)
         except ValueError as exc:
