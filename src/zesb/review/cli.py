@@ -89,7 +89,7 @@ def advise(
     model: Annotated[
         str,
         typer.Option(
-            "--model", help="resnet18, clip, tipsv2, qwen3.5, qwen3.8, or any checkpoint."
+            "--model", help="resnet18, clip, siglip2, tipsv2, qwen3.5, qwen3.8, or any checkpoint."
         ),
     ],
     labels: LabelsOption = FOOD_LABELS,

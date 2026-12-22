@@ -237,31 +237,33 @@ The server sends opaque trial tokens. Labels, conditions, and correct answers st
 ```bash
 uv sync --extra models   # adds the image models; use a machine with a GPU
 uv run zesb review prepare --food101 food-101 --uecfood256 UECFOOD256 --out data
-uv run zesb review advise --data data --model tipsv2 --method names        # benchmark only
+uv run zesb review advise --data data --model siglip2 --method names       # benchmark only
 uv run zesb review advise --data data --model qwen3.8 --method question    # benchmark only
 uv run zesb review advise --data data --model resnet18 --study-accuracy 0.8  # advice in the study
 uv run zesb review segment --data data                                  # SAM 3; --model sam2 for SAM 2.1
-uv run zesb review calibrate --data data --model tipsv2
+uv run zesb review calibrate --data data --model siglip2
 uv run zesb review audit --data data --out audit                        # two people rate audit/index.html
 uv run zesb review apply-audit --data data ratings_1.csv ratings_2.csv
 uv run zesb review check --config study.yaml
 uv run zesb review serve --config study.yaml --instance main
 uv run zesb review freeze --config study.yaml --instance main           # after session 1
 uv run zesb review export --config study.yaml --instance main --out export
-uv run zesb review loop --data data --model embeddinggemma2 --export export --out loop.csv
+uv run zesb review loop --data data --model qwen3-vl-embedding --export export --out loop.csv
 ```
 
-The defaults are the newest open models that load without code from the model repository. `--model` accepts every other checkpoint.
+Each role uses the newest open model that loads without code from the model repository, unless an older one performed better. `--model` accepts every other checkpoint.
 
 | Role | Short name | Model | Published | License |
 | :--- | :--- | :--- | :--- | :--- |
 | Object masks | `sam3` | SAM 3 | November 2025 | SAM License, access on request |
 | | `sam2` | SAM 2.1 Large | September 2024 | Apache-2.0 |
-| Label names, trained head, strength scale | `tipsv2` | TIPSv2 B/14 | April 2026 | Apache-2.0 |
+| Label names, trained head, strength scale | `siglip2` | SigLIP 2 B/16 | February 2025 | Apache-2.0 |
 | Question about each photo | `qwen3.8` | Qwen3.8 27B (56 GB) | August 2026 | Apache-2.0 |
 | | `qwen3.5` | Qwen3.5 9B (19 GB) | February 2026 | Apache-2.0 |
-| Feedback loop | `embeddinggemma2` | EmbeddingGemma 2 | September 2026 | Apache-2.0 |
+| Feedback loop | `qwen3-vl-embedding` | Qwen3-VL-Embedding 2B | January 2026 | Apache-2.0 |
 | Advice in the study | `resnet18` | ResNet-18 | 2015 | Apache-2.0 |
+
+Two older models stay because newer ones performed worse. From label names, TIPSv2 (`tipsv2`, April 2026) named 90.6% of 800 food photos correctly, SigLIP 2 96.9%, and CLIP 93.9%. On the image tasks of MMEB-v2, the published score of EmbeddingGemma 2 (September 2026) is [57.3](https://huggingface.co/google/embeddinggemma-2), and that of Qwen3-VL-Embedding 2B is [75.0](https://huggingface.co/tencent/WeMM-Embedding-2B).
 
 The model that gives the advice in a study must make enough errors. ResNet-18 meets this condition on photos of food. Current image encoders make too few errors.
 

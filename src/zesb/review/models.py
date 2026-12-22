@@ -36,15 +36,13 @@ Transform = Callable[[ImageArray, Item], ImageArray]
 CHECKPOINTS = {
     "resnet18": "microsoft/resnet-18",
     "clip": "openai/clip-vit-base-patch32",
+    "siglip2": "google/siglip2-base-patch16-224",
     "tipsv2": "google/tipsv2-b14",
     "qwen3.5": "Qwen/Qwen3.5-9B",
     "qwen3.8": "Qwen/Qwen3.8-27B",
-    "embeddinggemma2": "google/embeddinggemma-2",
+    "qwen3-vl-embedding": "Qwen/Qwen3-VL-Embedding-2B",
 }
-"""Short names. Every other name is read as a Hugging Face repository or a local folder.
-
-The names cover the newest open models that load without code from the model repository.
-"""
+"""Short names. Every other name is read as a Hugging Face repository or a local folder."""
 
 
 def read_rgb(path: Path) -> ImageArray:
@@ -117,7 +115,7 @@ class Embedder:
 
 
 class SentenceEmbedder(Embedder):
-    """Image encoder in the Sentence Transformers format, for example EmbeddingGemma 2."""
+    """Image encoder in the Sentence Transformers format, for example Qwen3-VL-Embedding."""
 
     def __init__(self, checkpoint: str) -> None:
         from sentence_transformers import SentenceTransformer
