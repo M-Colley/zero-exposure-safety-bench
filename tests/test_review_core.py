@@ -6,6 +6,7 @@ import hashlib
 import json
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -23,7 +24,7 @@ from zesb.review.demo import demo_scale
 from zesb.review.feedback import LoopSettings, ReviewRates, run_loop
 from zesb.review.items import Item, LabelSet, prepare_food, read_items
 from zesb.review.masking import MASKED_STYLES, MaskStyle, fallback_segments
-from zesb.review.models import softmax
+from zesb.review.models import calibrate_masks, embed_items, softmax, train_head
 from zesb.review.sampling import ItemPool, cell_counts, cell_of
 from zesb.review.sheets import apply_audit, write_audit
 from zesb.schemas import SafeError
@@ -94,6 +95,46 @@ def test_masks_remove_more_detail_with_strength_at_every_resolution(style: MaskS
         reduced = Image.fromarray(scale.apply(large, style, 0.6)).resize((320, 240), 5)
         difference = np.asarray(reduced, float) - scale.apply(photo, style, 0.6).astype(float)
         assert np.abs(difference).mean() < 6.0
+
+
+class _Gradients:
+    """Stand-in for an image encoder that sees the direction of clear edges."""
+
+    checkpoint = "gradients"
+
+    def images(self, batch: list[np.ndarray]) -> np.ndarray:
+        rows = [[np.abs(np.diff(i.mean(axis=2), axis=a)).mean() for a in (0, 1)] for i in batch]
+        return np.round(rows).astype(np.float32)
+
+
+def test_calibration_measures_accuracy_on_masked_photos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rng, items = np.random.default_rng(0), []
+    for number in range(24):
+        wave = np.where((np.arange(256) + rng.integers(16)) % 16 < 8, 60, 200)
+        stripes = np.tile(wave, (256, 1)) + rng.normal(0, 8, (256, 256))
+        grey = np.clip(stripes if number % 2 else stripes.T, 0, 255)
+        cv2.imwrite(str(tmp_path / f"{number}.png"), grey.astype(np.uint8))
+        label = FOOD.ids[number % 2]
+        items.append(
+            Item(item_id=str(number), file=f"{number}.png", label=label, source="s", split="train")
+        )
+    calls: list[int] = []
+
+    def segment(image: np.ndarray) -> np.ndarray:
+        calls.append(1)
+        return fallback_segments(image)
+
+    monkeypatch.setattr("zesb.review.models.fallback_segments", segment)
+    encoder: Any = _Gradients()
+    features = embed_items(encoder, items, tmp_path)
+    head = train_head(features, [item.label for item in items], FOOD)
+    scale, record = calibrate_masks(encoder, head, items, tmp_path, FOOD, grid=4)
+    assert record["unmasked_accuracy"] == 1.0
+    assert record["accuracy"]["blur"][0] > record["accuracy"]["blur"][-1]
+    assert len(calls) == len(items)  # one segmentation per photo, not one per strength
+    assert scale.raw_value(MaskStyle.BLUR, 0.2) < scale.raw_value(MaskStyle.BLUR, 0.8)
 
 
 def test_unmasked_style_returns_the_photo_with_full_detail() -> None:

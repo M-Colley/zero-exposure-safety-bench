@@ -22,6 +22,7 @@ from zesb.review.masking import (
     MaskScale,
     MaskStyle,
     apply_raw,
+    fallback_segments,
     fit_scale,
 )
 from zesb.schemas import SafeError
@@ -198,13 +199,17 @@ def calibrate_masks(
     """
     index = {label_id: i for i, label_id in enumerate(labels.ids)}
     truth = np.array([index[item.label] for item in items])
+    segments: dict[str, NDArray[np.uint8]] = {}
 
     def accuracy(style: MaskStyle, raw: float) -> float:
         def mask(image: ImageArray, item: Item) -> ImageArray:
-            segments = None
-            if style is MaskStyle.SILHOUETTE and segments_dir is not None:
-                segments = read_segments(segments_dir / f"{item.item_id}.png")
-            return apply_raw(image, style, raw, segments)
+            if style is MaskStyle.SILHOUETTE and item.item_id not in segments:
+                segments[item.item_id] = (
+                    fallback_segments(image)
+                    if segments_dir is None
+                    else read_segments(segments_dir / f"{item.item_id}.png")
+                )
+            return apply_raw(image, style, raw, segments.get(item.item_id))
 
         features = embed_items(embedder, items, media_dir, transform=mask)
         return float((head.predict(features) == truth).mean())
