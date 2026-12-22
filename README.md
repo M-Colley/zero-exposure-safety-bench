@@ -263,7 +263,7 @@ The defaults are the newest open models that load without code from the model re
 | Feedback loop | `embeddinggemma2` | EmbeddingGemma 2 | September 2026 | Apache-2.0 |
 | Advice in the study | `resnet18` | ResNet-18 | 2015 | Apache-2.0 |
 
-The advice in the study comes from an old model on purpose. A reliance study needs wrong advice, and current models make too few errors on photos of food.
+The model that gives the advice in a study must make enough errors. ResNet-18 meets this condition on photos of food. Current image encoders make too few errors.
 
 By default, both segmentation models segment everything in a photo. With the list `objects` in the label set, SAM 3 segments only the named objects, for example weapons. Its license excludes activities under ITAR and end uses that trade controls prohibit, for example military, nuclear, and espionage purposes. SAM 2.1 has no such terms.
 
