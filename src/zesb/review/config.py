@@ -205,6 +205,13 @@ def _merged(base: dict[str, Any], changes: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _settings(path: Path) -> dict[str, Any]:
+    """Settings of a file, on top of those of the file that it extends."""
+    raw: dict[str, Any] = yaml.safe_load(path.read_text(encoding="utf-8"))
+    base = raw.pop("extends", None)
+    return _merged(_settings(path.parent / base), raw) if base else raw
+
+
 class StudyConfig(BaseModel):
     """A complete study."""
 
@@ -239,16 +246,16 @@ class StudyConfig(BaseModel):
         ``texts`` is a folder or a list of folders. The first folder that has a file provides it.
 
         ``extends: study.yaml`` takes all settings from another file in the same folder, so that
-        a variant such as a pilot only lists its differences.
+        a variant such as a pilot only lists its differences. The other file can extend a third one.
         """
         try:
-            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-            if base := raw.pop("extends", None):
-                raw = _merged(yaml.safe_load((path.parent / base).read_text(encoding="utf-8")), raw)
+            raw = _settings(path)
             for key in ("labels", "data"):
                 raw[key] = path.parent / raw[key]
             texts = raw["texts"]
             raw["texts"] = [path.parent / t for t in ([texts] if isinstance(texts, str) else texts)]
             return cls.model_validate(raw)
-        except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
+        except RecursionError:
+            raise SafeError("Invalid study configuration: files extend each other") from None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as exc:
             raise SafeError(f"Invalid study configuration: {exc}") from None

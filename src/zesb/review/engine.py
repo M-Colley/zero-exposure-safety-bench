@@ -96,7 +96,11 @@ class Engine:
         try:
             space = config.session_1.space.within(limits)
         except ValueError as exc:
-            raise SafeError(f"The mask scale does not fit the study: {exc}") from None
+            matched = "With match_exposure, all styles share the strengths of the standard. "
+            raise SafeError(
+                f"The mask scale does not fit the study. "
+                f"{matched if config.session_2.match_exposure else ''}{exc}"
+            ) from None
         session = config.session_1.model_copy(update={"space": space})
         return config.model_copy(update={"session_1": session})
 

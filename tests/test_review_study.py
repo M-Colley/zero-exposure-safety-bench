@@ -509,10 +509,16 @@ def test_people_can_choose_their_personal_setup(demo_config: Path, tmp_path: Pat
     with pytest.raises(SafeError, match="does not exist"):
         site.engine.example(len(options), 0)
 
+    variant = folder / "variant.yaml"
+    variant.write_text(f"extends: {path.name}\nname: variant\n", encoding="utf-8")
+    assert StudyConfig.load(variant).session_2.personal == "choice"
     changes["session_1"] = {"space": {"styles": ["blur"], "show_uncertainty": [False]}}
     path.write_text(yaml.safe_dump(changes), encoding="utf-8")
     with pytest.raises(SafeError, match="match_exposure needs"):
-        StudyConfig.load(path)
+        StudyConfig.load(variant)
+    path.write_text(f"extends: {variant.name}\n", encoding="utf-8")
+    with pytest.raises(SafeError, match="extend each other"):
+        StudyConfig.load(variant)
 
 
 def test_feedback_loop_uses_the_observed_review_rates(
