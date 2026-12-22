@@ -11,6 +11,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 import pytest
 import yaml
@@ -23,10 +24,11 @@ from starlette.testclient import TestClient
 from zesb.review import optimise
 from zesb.review.cli import probes, simulate_study
 from zesb.review.config import Setup, StudyConfig
-from zesb.review.demo import create_demo
+from zesb.review.demo import create_demo, demo_scale
 from zesb.review.engine import CONDITIONS, WILLIAMS_SQUARE, Engine, open_engine
 from zesb.review.export import export_study, payment_rows, people_scale, waiting_rows
 from zesb.review.feedback import observed_rates
+from zesb.review.items import read_items
 from zesb.review.masking import MASKED_STYLES, MaskStyle
 from zesb.review.optimise import (
     BlockResult,
@@ -466,6 +468,30 @@ def test_optimisation_log_and_payments(completed: tuple[Site, Path]) -> None:
     plan = site.engine.config.payment
     assert len(rows) == 5
     assert all(plan.session_1 + plan.session_2 < r["due"] <= plan.highest for r in rows)
+
+
+def test_study_shows_the_silhouettes_that_the_scale_was_measured_with(
+    demo_config: Path, tmp_path: Path
+) -> None:
+    data = shutil.copytree(demo_config.parent, tmp_path / "study") / "data"
+    setup = Setup(style=MaskStyle.SILHOUETTE, strength=0.0)
+
+    def contrast() -> float:
+        engine = open_engine(data.parent / demo_config.name, tmp_path)
+        photo = np.frombuffer(engine._jpeg(engine.examples[0], setup), dtype=np.uint8)
+        return float(cv2.imdecode(photo, cv2.IMREAD_COLOR).std(axis=(0, 1)).max())
+
+    assert contrast() > 5
+    (data / "segments").mkdir()
+    one_area = cv2.imencode(".png", np.ones((384, 512), dtype=np.uint8))[1].tobytes()
+    for item in read_items(data / "items.jsonl"):
+        (data / "segments" / f"{item.item_id}.png").write_bytes(one_area)
+    source = {"model": "test", "objects": ""}
+    (data / "segments" / "source.json").write_text(json.dumps(source), encoding="utf-8")
+    with pytest.raises(SafeError, match="other silhouettes"):
+        contrast()
+    demo_scale().model_copy(update={"segments": source}).save(data / "mask_scale.json")
+    assert contrast() < 1
 
 
 def test_people_can_choose_their_personal_setup(demo_config: Path, tmp_path: Path) -> None:

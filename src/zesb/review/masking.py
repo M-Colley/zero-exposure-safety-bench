@@ -2,15 +2,15 @@
 
 Raw parameters are fractions of the shorter image side, so a setting removes the same detail at
 every resolution. ``MaskScale`` maps a strength in [0, 1] to the raw parameter of each style.
-The map is calibrated with a classifier trained on unmasked photos. Strength 0 keeps most of the
-detail that the classifier uses, strength 1 removes nearly all of it, and equal strengths leave
+The map is calibrated with classifiers trained on masked photos or with people. Strength 0 keeps
+most of the detail that they use, strength 1 removes nearly all of it, and equal strengths leave
 equal detail in all styles.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -132,12 +132,14 @@ class MaskScale(BaseModel):
     ``raw`` and ``detail`` are tabulated on a common grid of strengths per style. ``detail`` is
     the classifier accuracy that remains, rescaled so that 0 is chance and 1 is unmasked.
     ``reachable`` holds the lowest and highest strength that a style can produce. A line drawing,
-    for example, always lacks colour, so it has no weak version.
+    for example, always lacks colour, so it has no weak version. ``segments`` names the model
+    behind the silhouettes and is empty for the segmentation without a neural network.
     """
 
     model_config = STRICT
 
     proxy: str
+    segments: dict[str, str] = Field(default_factory=dict)
     strengths: list[float] = Field(min_length=2)
     raw: dict[MaskStyle, list[float]]
     detail: dict[MaskStyle, list[float]]
@@ -173,6 +175,27 @@ class MaskScale(BaseModel):
     def load(cls, path: Path) -> MaskScale:
         """Read a scale from JSON."""
         return cls.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+def segments_source(data: Path) -> dict[str, str]:
+    """Model and objects behind the stored segments; empty if there are none."""
+    path = data / "segments" / "source.json"
+    if not path.exists():
+        return {}
+    return {str(k): str(v) for k, v in json.loads(path.read_text(encoding="utf-8")).items()}
+
+
+def load_scale(data: Path, item_ids: Iterable[str]) -> MaskScale:
+    """Strength scale of a data folder, if it fits the silhouettes of all given photos."""
+    scale, source = MaskScale.load(data / "mask_scale.json"), segments_source(data)
+    if source != scale.segments:
+        raise SafeError(
+            "The strength scale was measured with other silhouettes. Run 'zesb review calibrate'"
+        )
+    missing = sum(not (data / "segments" / f"{item_id}.png").exists() for item_id in item_ids)
+    if source and missing:
+        raise SafeError(f"{missing} photos have no segments. Run 'zesb review segment' again")
+    return scale
 
 
 def fit_scale(
@@ -223,7 +246,7 @@ def fit_scale(
 
 
 def fallback_segments(rgb: ImageArray, scale: float = 300.0) -> Segments:
-    """Graph-based segmentation without a neural network, used where SAM 2 is not installed."""
+    """Graph-based segmentation without a neural network, used for photos without stored masks."""
     from skimage.segmentation import felzenszwalb
 
     height, width = rgb.shape[:2]
@@ -243,10 +266,78 @@ def rank_by_area(labels: NDArray[Any], limit: int = 254) -> Segments:
     return np.asarray(rank[inverse].reshape(labels.shape), dtype=np.uint8)
 
 
-class Segmenter:
-    """Automatic object masks from SAM 2 through the transformers pipeline."""
+SEGMENTERS = {
+    "sam3": "facebook/sam3",
+    "sam3.1": "unsloth/sam3.1",
+    "sam2": "facebook/sam2.1-hiera-large",
+}
+"""Short names of segmentation models. SAM 3 and 3.1 use the SAM License, SAM 2.1 Apache-2.0."""
 
-    def __init__(self, checkpoint: str = "facebook/sam2.1-hiera-tiny", points: int = 16) -> None:
+
+def load_segmenter(model: str, objects: Sequence[str]) -> Callable[[ImageArray], Segments]:
+    """Segmenter of everything in a photo or, for SAM 3, of the ``objects`` in the label set."""
+    from transformers import AutoConfig
+
+    checkpoint = SEGMENTERS.get(model, model)
+    try:
+        kind = AutoConfig.from_pretrained(checkpoint).model_type
+        if objects and kind.startswith("sam3"):
+            return ObjectSegmenter(checkpoint, objects)
+        if kind == "sam3":
+            raise SafeError("This model needs the list 'objects' in the label set")
+        return GridSegmenter(checkpoint)
+    except OSError as exc:
+        if "gated repo" not in str(exc):
+            raise
+        raise SafeError(
+            f"Accept the license at https://huggingface.co/{checkpoint}, then log in with "
+            "'hf auth login'. SAM 2.1 needs neither: --model sam2"
+        ) from None
+
+
+def label_map(masks: Iterable[NDArray[np.bool_]], shape: tuple[int, int]) -> Segments:
+    """Label map of object masks. Smaller objects lie on top of larger ones."""
+    labels = np.zeros(shape, dtype=np.int64)
+    for number, mask in enumerate(sorted(masks, key=lambda m: -int(m.sum())), start=1):
+        labels[mask] = number
+    return np.asarray(cv2.medianBlur(rank_by_area(labels), 7), dtype=np.uint8)  # drops speckles
+
+
+class ObjectSegmenter:
+    """Masks of all objects that match short noun phrases, from SAM 3."""
+
+    def __init__(self, checkpoint: str, objects: Sequence[str], threshold: float = 0.5) -> None:
+        import torch
+        from transformers import Sam3Model, Sam3Processor
+
+        self.torch, self.threshold = torch, threshold
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.model = Sam3Model.from_pretrained(checkpoint, dtype="auto").eval().to(self.device)
+        self.processor = Sam3Processor.from_pretrained(checkpoint)
+        self.prompts = [self.processor(text=o, return_tensors="pt") for o in objects]
+
+    def __call__(self, rgb: ImageArray) -> Segments:
+        """Label map of the photo. The image is encoded once for all phrases."""
+        from PIL import Image
+
+        image = self.processor(images=Image.fromarray(rgb), return_tensors="pt")
+        pixels = image["pixel_values"].to(self.device, self.model.dtype)
+        masks: list[NDArray[np.bool_]] = []
+        with self.torch.inference_mode():
+            view = self.model.get_vision_features(pixel_values=pixels)
+            for prompt in self.prompts:
+                output = self.model(vision_embeds=view, **prompt.to(self.device))
+                found = self.processor.post_process_instance_segmentation(
+                    output, threshold=self.threshold, target_sizes=[rgb.shape[:2]]
+                )
+                masks.extend(found[0]["masks"].cpu().numpy().astype(bool))
+        return label_map(masks, (rgb.shape[0], rgb.shape[1]))
+
+
+class GridSegmenter:
+    """Masks of everything in a photo, from SAM 3 or SAM 2.1 with a grid of points."""
+
+    def __init__(self, checkpoint: str, points: int = 16) -> None:
         import torch
         from transformers import pipeline
 
@@ -256,12 +347,15 @@ class Segmenter:
         )
 
     def __call__(self, rgb: ImageArray) -> Segments:
-        """Label map of the photo. Smaller objects lie on top of larger ones."""
+        """Label map of the photo."""
         from PIL import Image
 
-        found = self.pipe(Image.fromarray(rgb), points_per_side=self.points, points_per_batch=64)
-        labels = np.zeros(rgb.shape[:2], dtype=np.int64)
-        masks = [np.asarray(mask, dtype=bool) for mask in found["masks"]]
-        for number, mask in enumerate(sorted(masks, key=lambda m: -int(m.sum())), start=1):
-            labels[mask] = number
-        return rank_by_area(labels)
+        found = self.pipe(
+            Image.fromarray(rgb),
+            points_per_batch=64,
+            points_per_crop=self.points,
+            pred_iou_thresh=0.7,  # The usual limits (0.88 and 0.95) drop most dishes
+            stability_score_thresh=0.8,
+        )
+        masks = (np.asarray(mask, dtype=bool) for mask in found["masks"])
+        return label_map(masks, (rgb.shape[0], rgb.shape[1]))

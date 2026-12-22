@@ -27,7 +27,7 @@ from markdown_it import MarkdownIt
 from zesb.review.advice import Advice
 from zesb.review.config import BlockPlan, Setup, StudyConfig
 from zesb.review.items import LabelSet, read_items
-from zesb.review.masking import MaskScale, MaskStyle
+from zesb.review.masking import MaskStyle, load_scale
 from zesb.review.models import read_rgb, read_segments
 from zesb.review.optimise import BlockResult, GroupModel, Selection, propose
 from zesb.review.sampling import ItemPool, supply
@@ -64,8 +64,6 @@ class Engine:
         self.pilot = pilot
         self.places = config.payment.pilots if pilot else config.payment.participants
         self.labels = LabelSet.load(config.labels)
-        self.scale = MaskScale.load(config.data / "mask_scale.json")
-        self.config = self._limited(config)
         advice = [
             Advice.model_validate_json(line)
             for line in (config.data / "advice.jsonl").read_text(encoding="utf-8").splitlines()
@@ -76,6 +74,8 @@ class Engine:
         # One photo with and one without a target; calibration photos do not occur in the study.
         spare = {self.labels[i.label].target: i.item_id for i in items if i.split == "calibration"}
         self.examples = [spare[key] for key in sorted(spare, reverse=True)]
+        self.scale = load_scale(config.data, [*self.pool.by_id, *self.examples])
+        self.config = self._limited(config)
         self._locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
         self._optimiser = threading.Semaphore(1)
         self._check_content()
@@ -537,9 +537,9 @@ class Engine:
 
     def _jpeg(self, item_id: str, setup: Setup) -> bytes:
         rgb = read_rgb(self.config.data / "media" / self.files[item_id])
+        stored = setup.style is MaskStyle.SILHOUETTE and self.scale.segments
         path = self.config.data / "segments" / f"{item_id}.png"
-        use_segments = setup.style is MaskStyle.SILHOUETTE and path.exists()
-        segments = read_segments(path) if use_segments else None
+        segments = read_segments(path) if stored else None
         rgb = self.scale.apply(rgb, setup.style, setup.strength, segments)
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
         return bytes(cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])[1])

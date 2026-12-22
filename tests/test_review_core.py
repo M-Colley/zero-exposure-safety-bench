@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import string
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import cv2
@@ -19,18 +21,22 @@ from PIL import Image
 from tests.conftest import make_geometric_scene_rgb
 
 from zesb.review.advice import Advice, benchmark, build_advice, plausible_sets
+from zesb.review.cli import calibrate, segment
 from zesb.review.config import BlockPlan, DesignSpace, Payment, Setup
 from zesb.review.demo import demo_scale
 from zesb.review.feedback import LoopSettings, ReviewRates, run_loop
-from zesb.review.items import Item, LabelSet, prepare_food, read_items
+from zesb.review.items import Item, LabelSet, prepare_food, read_items, write_jsonl
 from zesb.review.masking import (
     MASKED_STYLES,
     RAW_RANGE,
+    SEGMENTERS,
     MaskStyle,
     fallback_segments,
     fit_scale,
+    label_map,
+    load_scale,
 )
-from zesb.review.models import calibrate_masks, softmax
+from zesb.review.models import VisionLanguageChooser, calibrate_masks, softmax
 from zesb.review.sampling import ItemPool, cell_counts, cell_of
 from zesb.review.sheets import apply_audit, write_audit
 from zesb.review.simulate import Reviewer
@@ -175,6 +181,100 @@ def test_simulated_reviewer_can_lose_all_trust_in_the_ai() -> None:
     for _ in range(50):
         flagged, _, time_ms = reviewer.review(setup, 0.4, True, False, uncertain=False)
         assert isinstance(flagged, bool) and time_ms > 0
+
+
+def test_small_objects_lie_on_top_of_large_ones() -> None:
+    small, large = np.zeros((80, 120), dtype=bool), np.ones((80, 120), dtype=bool)
+    small[20:60, 20:60], large[:, 100:] = True, False
+    large[70, ::2] = False  # noise at the edge of a mask
+    segments = label_map([large, small], (80, 120))
+    assert segments[40, 40] == 2 and segments[40, 80] == 1 and segments[40, 110] == 0
+    assert (segments[70, :90] == 1).all()
+    assert not label_map([], (80, 120)).any()
+
+
+def test_segmentation_resumes_and_never_mixes_two_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    labels, media, calls = ROOT / "configs" / "labels_food.yaml", tmp_path / "media", []
+    media.mkdir()
+    items = [
+        Item(item_id=str(n), file=f"{n}.png", label="pho", source="food101", split=split)
+        for n, split in enumerate(("train", "calibration", "pool", "pool"))
+    ]
+    write_jsonl(tmp_path / "items.jsonl", items)
+    for item in items:
+        Image.fromarray(PHOTO).save(media / item.file)
+
+    def load(model: str, objects: list[str]) -> Any:
+        assert objects == FOOD.objects
+        return lambda rgb: calls.append(model) or fallback_segments(rgb)
+
+    monkeypatch.setattr("zesb.review.models.load_segmenter", load)
+    (tmp_path / "segments").mkdir()
+    (tmp_path / "segments" / "1.png").write_bytes(b"map of unknown origin")
+    segment(tmp_path, None, labels, limit=1)
+    segment(tmp_path, "sam2", labels, limit=None, preview=tmp_path / "preview.jpg")
+    assert calls == ["sam2"] * 3
+    with Image.open(tmp_path / "preview.jpg") as preview:
+        assert preview.size == (1024, 3 * 512)
+    assert sorted(p.stem for p in (tmp_path / "segments").glob("*.png")) == ["1", "2", "3"]
+    with pytest.raises(SafeError, match="another model"):
+        segment(tmp_path, "sam3", labels, limit=None)
+
+    def measure(_: Any, train: list[Item], test: list[Item], *__: Any, segments_dir: Path) -> Any:
+        assert [i.item_id for i in (*train, *test)] == ["0", "1"]
+        assert all((segments_dir / f"{i.item_id}.png").exists() for i in (*train, *test))
+        return demo_scale(), {"unmasked_accuracy": 1.0}
+
+    demo_scale().save(tmp_path / "mask_scale.json")
+    with pytest.raises(SafeError, match="other silhouettes"):
+        load_scale(tmp_path, [])
+    monkeypatch.setattr("zesb.review.models.load_embedder", lambda name: None)
+    monkeypatch.setattr("zesb.review.models.calibrate_masks", measure)
+    calibrate(tmp_path, "siglip2", labels)  # also segments the training photos that it needs
+    assert calls == ["sam2"] * 3 + [SEGMENTERS["sam2"]]
+    assert load_scale(tmp_path, "0123").segments == {"model": SEGMENTERS["sam2"], "objects": ""}
+    with pytest.raises(SafeError, match="1 photos have no segments"):
+        load_scale(tmp_path, "01234")
+
+
+def test_question_changes_the_order_of_the_labels_but_not_of_the_result(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    chooser = VisionLanguageChooser.__new__(VisionLanguageChooser)
+    chooser.torch, chooser.device = torch, "cpu"
+    chooser.names = [label.name for label in FOOD.labels]
+    chooser.letters = (string.ascii_uppercase + string.ascii_lowercase)[: len(chooser.names)]
+    chooser.letter_ids = list(range(len(chooser.names)))
+    answers: list[int] = []
+
+    class Inputs(dict[str, Any]):
+        def to(self, _: str) -> Inputs:
+            return self
+
+    def template(messages: list[dict[str, Any]], **options: Any) -> Inputs:
+        assert options["enable_thinking"] is False
+        lines = messages[0]["content"][1]["text"].splitlines()
+        answers.append(next(n for n, line in enumerate(lines[1:]) if line.endswith(". Pho")))
+        return Inputs()
+
+    def model(logits_to_keep: int) -> Any:
+        logits = torch.zeros(1, logits_to_keep, len(chooser.names))
+        logits[0, -1, answers[-1]] = 9.0
+        return SimpleNamespace(logits=logits)
+
+    chooser.processor, chooser.model = SimpleNamespace(apply_chat_template=template), model
+    Image.fromarray(PHOTO).save(tmp_path / "photo.png")
+    items = [
+        Item(item_id=str(n), file="photo.png", label="pho", source="food101", split="pool")
+        for n in range(6)
+    ]
+    scores = chooser.score(items, tmp_path, tmp_path / "scores.npz")
+    assert len(set(answers)) > 1
+    assert [FOOD.ids[int(row.argmax())] for row in scores] == ["pho"] * 6
+    assert np.allclose(scores.sum(axis=1), 1.0)
+    chooser.score(items, tmp_path, tmp_path / "scores.npz")
+    assert len(answers) == 6
 
 
 def test_unmasked_style_returns_the_photo_with_full_detail() -> None:

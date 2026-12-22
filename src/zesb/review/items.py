@@ -35,13 +35,19 @@ class Label(BaseModel):
 
 
 class LabelSet(BaseModel):
-    """Closed set of labels with the fixed rule that maps each label to a decision."""
+    """Closed set of labels with the fixed rule that maps each label to a decision.
+
+    ``objects`` lists short noun phrases, for example "person". SAM 3.1 then segments only what
+    matches one of them. If a phrase names a target, the silhouettes show the decision of a
+    second model.
+    """
 
     model_config = STRICT
 
     name: str
     version: str
     prompt: str = "a photo of {}."
+    objects: list[str] = Field(default_factory=list)
     labels: list[Label] = Field(min_length=2)
 
     @model_validator(mode="after")

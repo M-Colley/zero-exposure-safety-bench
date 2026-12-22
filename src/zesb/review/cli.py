@@ -89,7 +89,7 @@ def advise(
     model: Annotated[
         str,
         typer.Option(
-            "--model", help="resnet18, convnext, clip, siglip2, qwen3-vl, or a checkpoint."
+            "--model", help="resnet18, clip, siglip2, tipsv2, qwen3.5, qwen3.8, or any checkpoint."
         ),
     ],
     labels: LabelsOption = FOOD_LABELS,
@@ -145,20 +145,37 @@ def advise(
 
 
 @app.command()
-def segment(data: DataOption) -> None:
-    """Segment all photos outside the training split with SAM 2 for the silhouette style."""
-    import cv2
+def segment(
+    data: DataOption,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="sam2, sam3, sam3.1, or a checkpoint of one of them."),
+    ] = None,
+    labels: LabelsOption = FOOD_LABELS,
+    limit: Annotated[
+        int | None, typer.Option("--limit", min=1, help="Stop after this number of photos.")
+    ] = None,
+    preview: Annotated[
+        Path | None,
+        typer.Option("--preview", help="JPEG with ten photos next to their silhouettes."),
+    ] = None,
+) -> None:
+    """Segment all photos outside the training split for the silhouette style.
 
-    from zesb.review.masking import Segmenter
-    from zesb.review.models import read_rgb
+    The default is SAM 2.1 for everything in a photo and SAM 3.1 if the label set lists objects.
+    """
+    from zesb.review.models import read_rgb, read_segments, segment_items
+    from zesb.review.sheets import write_preview
 
-    segmenter, folder = Segmenter(), data / "segments"
-    folder.mkdir(exist_ok=True)
-    for item in read_items(data / "items.jsonl"):
-        path = folder / f"{item.item_id}.png"
-        if item.split != "train" and not path.exists():
-            encoded = cv2.imencode(".png", segmenter(read_rgb(data / "media" / item.file)))[1]
-            path.write_bytes(encoded.tobytes())
+    items = [item for item in read_items(data / "items.jsonl") if item.split != "train"]
+    objects = LabelSet.load(labels).objects
+    segment_items(data, items, model or ("sam3.1" if objects else "sam2"), objects, limit)
+    photos = [(data / "media" / i.file, data / "segments" / f"{i.item_id}.png") for i in items]
+    done = [(photo, path) for photo, path in photos if path.exists()]
+    empty = sum(not read_segments(path).any() for _, path in done)
+    typer.echo(f"{len(done)} of {len(photos)} photos segmented, {empty} without any area")
+    if preview is not None:
+        write_preview([(read_rgb(p), read_segments(s)) for p, s in done[:10]], preview)
 
 
 @app.command()
@@ -170,7 +187,8 @@ def calibrate(
     test_per_label: Annotated[int, typer.Option("--test-per-label", min=5)] = 30,
 ) -> None:
     """Measure the detail each mask setting removes and write the common strength scale."""
-    from zesb.review.models import calibrate_masks, load_embedder
+    from zesb.review.masking import segments_source
+    from zesb.review.models import calibrate_masks, load_embedder, segment_items
 
     label_set, items = LabelSet.load(labels), read_items(data / "items.jsonl")
 
@@ -178,16 +196,19 @@ def calibrate(
         groups = ([i for i in items if (i.split, i.label) == (split, k)] for k in label_set.ids)
         return [item for group in groups for item in group[:count]]
 
-    segments = data / "segments"
+    train, test = sample("train", train_per_label), sample("calibration", test_per_label)
+    source = segments_source(data)
+    if source:
+        segment_items(data, [*train, *test], source["model"], label_set.objects)
     scale, record = calibrate_masks(
         load_embedder(model),
-        sample("train", train_per_label),
-        sample("calibration", test_per_label),
+        train,
+        test,
         data / "media",
         label_set,
-        segments_dir=segments if segments.exists() else None,
+        segments_dir=data / "segments" if source else None,
     )
-    scale.save(data / "mask_scale.json")
+    scale.model_copy(update={"segments": source}).save(data / "mask_scale.json")
     (data / "mask_scale_classifier.json").unlink(missing_ok=True)
     _json(data / "mask_calibration.json", record)
     typer.echo(f"Unmasked accuracy {record['unmasked_accuracy']:.3f}")
@@ -257,10 +278,12 @@ def apply_audit_command(
 def check(config: ConfigOption) -> None:
     """Report whether enough items exist and how often the plausible sets hold the truth."""
     from zesb.review.config import StudyConfig
+    from zesb.review.masking import load_scale
     from zesb.review.sampling import ItemPool, supply
 
     study = StudyConfig.load(config)
     advice = _read_advice(study.data / "advice.jsonl")
+    load_scale(study.data, [a.item_id for a in advice])
     typer.echo("source       target  advice   items  per person  views per item")
     for row in supply(study, ItemPool(advice)):
         cell = row.cell
@@ -288,7 +311,7 @@ def probes(
     examples: Annotated[int, typer.Option("--examples", min=1)] = 4,
 ) -> None:
     """Write masked example photos for the interviews as one HTML file."""
-    from zesb.review.masking import MaskScale
+    from zesb.review.masking import load_scale
     from zesb.review.sheets import write_probes
 
     label_set = LabelSet.load(labels)
@@ -297,7 +320,7 @@ def probes(
     names = [label for label in label_set.ids if label in clearest]
     wanted = {clearest[label] for label in names[:: max(1, len(names) // examples)][:examples]}
     chosen = [item for item in read_items(data / "items.jsonl") if item.item_id in wanted]
-    write_probes(chosen, label_set, MaskScale.load(data / "mask_scale.json"), data, out)
+    write_probes(chosen, label_set, load_scale(data, wanted), data, out)
 
 
 @app.command()
