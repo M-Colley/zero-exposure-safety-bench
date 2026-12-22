@@ -1,0 +1,26 @@
+# Demonstration study with synthetic shapes. Copy and adapt it for a real study.
+name: demo
+version: "1.0"
+seed: 1
+labels: labels.yaml
+data: data
+texts: texts
+email_domains: [example.org]
+practice: {trials: 4, ai_accuracy: 0.5, source: demo}
+session_1:
+  blocks: 5
+  initial: 4
+  block: {trials: 10, ai_accuracy: 0.8, source: demo}
+  space:
+    styles: [blur, pixelate, lines, silhouette]
+    strengths: [0.0, 0.25, 0.5, 0.75, 1.0]
+    show_uncertainty: [false, true]
+    reveal_costs: [2, 5, 8]
+session_2:
+  phases:
+    - {trials: 10, ai_accuracy: 0.8, source: demo}
+  standard: {style: blur, strength: 0.5, show_uncertainty: false, reveal_cost: 5}
+  earliest_day: 0
+  latest_day: 30
+accuracy_tolerance: 0.05
+payment: {session_1: 5.0, session_2: 5.0, max_bonus: 2.0, participants: 10, pilots: 5, budget: 180.0}

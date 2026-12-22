@@ -9,12 +9,14 @@ import numpy as np
 import pytest
 from pydantic import ValidationError
 
+from zesb.ingest import load_manifest
 from zesb.schemas import (
     CascadeResult,
     DatasetSample,
     FrameCandidate,
     GroundTruthState,
     MediaType,
+    SafeError,
     SanitizedErrorRecord,
     VerdictStatus,
 )
@@ -120,3 +122,17 @@ def test_cascade_result_clamps_scores_and_forbids_extra_fields() -> None:
             latency_ms=1.0,
             relative_path="secret/file.png",  # type: ignore[call-arg]
         )
+
+
+def test_manifest_errors_name_line_and_field_without_values(tmp_path: Path) -> None:
+    """A rejected row must not echo its path, because terminal output can be archived."""
+    manifest = tmp_path / "manifest.jsonl"
+    row = {"sample_id": "a", "media_type": "IMAGE", "ground_truth": "SENSITIVE"}
+    for relative_path, line in (("../victimname.png", 1), ("ok.png", 2)):
+        rows = [row | {"relative_path": relative_path}, row | {"relative_path": "victimname.png"}]
+        manifest.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+        with pytest.raises(SafeError, match=f"line {line}") as exc_info:
+            load_manifest(manifest)
+        assert "victimname" not in str(exc_info.value)
+        error = exc_info.value
+        assert error.__context__ is None or error.__suppress_context__

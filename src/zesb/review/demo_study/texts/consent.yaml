@@ -1,0 +1,6 @@
+intro: |
+  # Demonstration
+  This is a demonstration of the review interface. Replace this text with the approved information sheet.
+button: Start
+items:
+  - {id: agree, type: check, text: "I agree to take part."}

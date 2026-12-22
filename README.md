@@ -17,9 +17,10 @@
 | :--- | :--- | :--- |
 | **Three-Stage Detection Cascade** | Routes inputs sequentially through 256-bit `PDQ` hashing, calibrated Stage 2 classifiers, and Stage 3 vision-language verifiers | Benchmarks standalone models alongside realistic Trust and Safety production cascades |
 | **Hybrid Video Scene Sampling** | Combines `PySceneDetect` shot-boundary cuts with a configurable minimum FPS floor and 64-bit `pHash` frame deduplication | Captures brief sub-second violations inside long videos while eliminating redundant inference on static segments |
-| **Zero-Exposure Privacy Guardrails** | Excludes pixel arrays via `pydantic` validators, strips EXIF data, and forbids previews or file paths whenever `ground_truth == "SENSITIVE"` | Prevents accidental leakage of sensitive media into benchmark logs, `.eval` archives, or debugging notebooks |
-| **Calibrated High-Precision Metrics** | Extracts two-class softmax probabilities from local `vLLM` token logprobs to compute `PR-AUC`, `Recall @ 99.9% Precision`, and `Recall @ 0.1% FPR` | Evaluates detectors at operational reporting and quarantine thresholds stratified across benign hard-negative slices |
+| **Zero-Exposure Privacy Guardrails** | Excludes pixel arrays via `pydantic` validators, strips EXIF data, forbids previews of `SENSITIVE` items, and withholds file paths from results, logs, and error messages | Prevents accidental leakage of sensitive media into benchmark logs, `.eval` archives, or debugging notebooks |
+| **Calibrated High-Precision Metrics** | Extracts two-class softmax probabilities from local `vLLM` token logprobs to compute `PR-AUC`, `Recall @ 99.9% Precision`, and `Recall @ 0.1% FPR` with 95% confidence intervals | Evaluates detectors at operational reporting and quarantine thresholds stratified across benign hard-negative slices |
 | **Provider Block & Refusal Accounting** | Distinguishes `SENSITIVE` and `SAFE` predictions from `PROVIDER_BLOCKED` (`HTTP 400`) and `MODEL_REFUSED` responses | Separates strict taxonomy accuracy from upstream safety-filter interception rates |
+| **Fail-Closed, Resumable Runs** | Records unreadable media, unscored frames, and endpoint failures as `ERROR` with an opaque code, and appends every result to `results.jsonl` | One corrupt file neither ends a run nor counts as a safe item, and an interrupted run continues with `--resume` |
 | **Human Exposure Budget** | Counts sensitive items and video seconds routed to human review, against a review-everything baseline and at fixed recall targets | Quantifies how much a cascade reduces reviewer exposure to traumatic material, separately from detection accuracy |
 | **Air-Gapped Clearinghouse Container** | Packages the CLI in a rootless (`USER 65532:65532`), read-only OCI image with `ZESB_OFFLINE_ONLY=1` host enforcement | Enables external hotlines and clearinghouses (such as IWF, NCMEC, or Thorn) to audit and run models blindly on restricted datasets |
 
@@ -31,13 +32,13 @@
 flowchart LR
     IN["Manifest + Media Directory"] --> ING["Hybrid Ingestor (SHA-256 + PySceneDetect + pHash)"]
     ING --> S1["Stage 1: Perceptual Hash (256-bit PDQ)"]
-    S1 -->|"Hash Match"| POOL["Sliding-Window Video Pooling"]
+    S1 -->|"Hash Match"| POOL["Max Pooling over Frames (fails closed)"]
     S1 -->|"Unmatched"| S2["Stage 2: Calibrated Classifier (vLLM Logprobs / REST)"]
     S2 -->|"Borderline Score [0.25, 0.90]"| S3["Stage 3: Local VLM Verifier (JSON Schema Taxonomy)"]
     S2 -->|"High or Low Confidence"| POOL
     S3 --> POOL
     POOL --> MET["Dual-View Metrics + Sanitized Reporter"]
-    MET --> OUT["metrics.json + sanitized_errors.jsonl"]
+    MET --> OUT["metrics.json + sanitized_errors.jsonl + results.jsonl"]
 ```
 
 ---
@@ -73,7 +74,7 @@ Each line in `manifest.jsonl` declares one image or video relative to `--media-r
 
 ### 3. Run Cascade Evaluations
 
-Evaluate a local `PDQ` hash index together with local `vLLM` endpoints (`ShieldGemma 2 4B` for Stage 2 logprob scoring and `Qwen2.5-VL` or `Llama Guard 3 Vision` for Stage 3 contextual verification):
+Evaluate a local `PDQ` hash index together with local `vLLM` endpoints (`ShieldGemma 2 4B` for Stage 2 logprob scoring and `Qwen3-VL` for Stage 3 contextual verification). The Stage 2 question and the Stage 3 categories come from the taxonomy in `--config`. `--concurrency` sets the number of samples evaluated in parallel, and `--resume` continues an interrupted run whose inputs are unchanged:
 
 ```bash
 uv run zesb evaluate \
@@ -85,7 +86,7 @@ uv run zesb evaluate \
   --classifier-type vllm \
   --classifier-model shieldgemma-2-4b \
   --vlm-url http://127.0.0.1:8001/v1 \
-  --vlm-model qwen2.5-vl-7b-instruct \
+  --vlm-model qwen3-vl-8b-instruct \
   --output-dir ./results \
   --safe-previews
 ```
@@ -102,7 +103,7 @@ uv run zesb perturb-test \
 
 ### 4. Output Schema (`metrics.json`)
 
-`zesb` writes aggregate metrics to `metrics.json` and per-sample failure metadata to `sanitized_errors.jsonl`. Passing `--safe-previews` generates blurred (`radius=20`, `128x128`) thumbnails in `safe_false_positives.html` strictly for `SAFE` false positives while suppressing all visual data for `SENSITIVE` items.
+`zesb` writes aggregate metrics to `metrics.json`, per-sample failure metadata to `sanitized_errors.jsonl`, and all per-sample results to `results.jsonl`. `run_info` records software versions and the SHA-256 digests of the configuration, manifest, and hash index. Proportions carry Wilson intervals and ranking metrics carry stratified bootstrap intervals. Ranking metrics are `null` when a dataset holds only one class, because precision and false positive rate are then undefined. Passing `--safe-previews` generates blurred (`128x128`) thumbnails in `safe_false_positives.html` strictly for `SAFE` false positives while suppressing all visual data for `SENSITIVE` items.
 
 ```json
 {
@@ -127,6 +128,10 @@ uv run zesb perturb-test \
     "recall_at_precision_990": 0.920,
     "recall_at_fpr_001": 0.860,
     "recall_at_fpr_010": 0.945
+  },
+  "confidence_intervals": {
+    "pr_auc": [0.971, 0.993],
+    "recall": [0.877, 0.953]
   },
   "hard_negative_fpr_by_tag": {
     "combat_sports": 0.012,
@@ -156,7 +161,8 @@ uv run zesb perturb-test \
     }
   },
   "latency_p50_ms": 18.4,
-  "latency_p95_ms": 412.7
+  "latency_p95_ms": 412.7,
+  "run_info": {"zesb_version": "0.2.0", "input_sha256": {"manifest": "..."}}
 }
 ```
 
@@ -180,7 +186,7 @@ The budget makes cascade settings and review-interface interventions comparable 
 Possessing or transmitting CSAM outside statutory clearinghouses is illegal across jurisdictions. `zesb` supports blind remote evaluation where researchers package their detection pipeline into an auditable, network-isolated OCI container and submit that container to an authorized clearinghouse.
 
 ```bash
-docker build -t zesb:0.1.0 .
+docker build -t zesb:0.2.0 .
 
 docker run --rm \
   --network=none \
@@ -189,13 +195,71 @@ docker run --rm \
   -v /clearinghouse/input:/input:ro \
   -v /clearinghouse/models:/models:ro \
   -v /clearinghouse/output:/output:rw \
-  zesb:0.1.0 \
+  zesb:0.2.0 \
   --manifest /input/manifest.jsonl \
   --media-root /input/media \
   --config /app/configs/inhope_multilabel.yaml \
   --hash-index /models/pdq_hashes.jsonl \
   --output-dir /output
 ```
+
+---
+
+## Masked Review with AI Advice
+
+`zesb review` is a web interface and study platform for reviewers who see masked images while an AI analyzes the original. It measures how strongly images can be masked before reviewers stop noticing AI errors. The interface shows a masked image, the advice of an offline model, optionally a set of plausible answers with a mark for uncertain advice, and a button that reveals the original at a cost.
+
+Try it with synthetic shapes. No dataset, model, or network is needed:
+
+```bash
+uv sync --extra review
+uv run zesb review demo --out demo
+uv run zesb review serve --config demo/study.yaml --instance run --print-codes
+```
+
+Open `http://127.0.0.1:8080`, enter any address that ends in `example.org`, and copy the login code from the terminal. `zesb review simulate` runs the same study with simulated reviewers.
+
+| Part | Method | Library |
+| :--- | :--- | :--- |
+| Masking | Blur, pixelation, line drawing, flat-color silhouettes on one strength scale | OpenCV, SAM 2, scikit-image |
+| Strength scale | Share of detail that a classifier can still use, trained anew on masked photos for every setting | scikit-learn isotonic regression |
+| Advice | Frozen image encoders with a trained head or label names, vision-language models | Transformers |
+| Uncertainty | Conformal prediction sets, calibrated for the share of AI errors that reviewers see | MAPIE |
+| Session 1 | Three-objective Bayesian optimization of the interface for each person (exposure, accuracy, decision time) | BoTorch |
+| Session 2 | Unmasked view, fixed standard, group setup, and personal setup in Williams-square order. The personal setup comes from the model or from the person's own choice among the setups that keep accuracy within the tolerance. The fixed standard can get the same exposure as the group setup. | |
+| Feedback loop | Simulated retraining of a classifier on the decisions of the reviewers | scikit-learn, AutoGluon |
+| Interface | Server-side study logic, one custom trial plugin | FastAPI, jsPsych, SQLite |
+
+The server sends opaque trial tokens. Labels, conditions, and correct answers stay on the server, and an original leaves it only after the reveal is recorded. E-mail addresses, consent, and payments are stored in a separate file from responses. A reload or lost connection continues at the same trial.
+
+### Preparing a study
+
+```bash
+uv sync --extra models   # adds the image models; use a machine with a GPU
+uv run zesb review prepare --food101 food-101 --uecfood256 UECFOOD256 --out data
+uv run zesb review advise --data data --model siglip2 --method names       # benchmark only
+uv run zesb review advise --data data --model qwen3-vl --method question   # benchmark only
+uv run zesb review advise --data data --model resnet18 --study-accuracy 0.8
+uv run zesb review segment --data data
+uv run zesb review calibrate --data data --model clip
+uv run zesb review audit --data data --out audit                        # two people rate audit/index.html
+uv run zesb review apply-audit --data data ratings_1.csv ratings_2.csv
+uv run zesb review check --config study.yaml
+uv run zesb review serve --config study.yaml --instance main
+uv run zesb review freeze --config study.yaml --instance main           # after session 1
+uv run zesb review export --config study.yaml --instance main --out export
+uv run zesb review loop --data data --model qwen3-vl-embedding --export export --out loop.csv
+```
+
+The audit is needed because photos with wrong AI decisions include photos with wrong dataset labels. Raters see both names in random order and do not learn which one the AI gave.
+
+A classifier may recognize less in line drawings than people do, so its strength scale is a starting point. Fixed setups with `show_advice: false` and `reveal_cost: null` measure what people recognize in masked photos. `zesb review rescale` turns their accuracy into the strength scale.
+
+`docker build --target review -t zesb-review .` builds an offline container of this part. Your own material works in the same way: provide `items.jsonl`, `advice.jsonl`, a label set, and a study configuration as created by `zesb review demo`.
+
+### Data licenses
+
+This repository contains no photos. Food-101 images belong to their photographers and may be used within scientific fair use. UECFood-256 is limited to non-commercial research. The questionnaire in `trust.yaml` is licensed under CC BY-SA 4.0 by Moritz Körber.
 
 ---
 
@@ -229,9 +293,11 @@ task = create_zesb_inspect_task(
 All automated tests generate synthetic RGB images and multi-scene `.mp4` videos at runtime in temporary directories, including raw-byte leak audits verifying that filenames, paths, and image headers never appear in outputs.
 
 ```bash
+uv sync --dev --extra review
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy --strict src/zesb
+uv run playwright install chromium
 uv run pytest -v
 ```
 
@@ -246,7 +312,7 @@ If you use `zesb` in academic publications or grant proposals, please cite the s
   author       = {Colley, Mark},
   title        = {{Zero-Exposure Safety Benchmark (zesb)}},
   year         = {2026},
-  version      = {0.1.0},
+  version      = {0.2.0},
   url          = {https://github.com/M-Colley/zero-exposure-safety-bench},
   license      = {Apache-2.0}
 }

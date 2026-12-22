@@ -1,14 +1,17 @@
-"""Three-stage cascade router and sliding-window video temporal pooling."""
+"""Three-stage cascade router and video pooling."""
 
 from __future__ import annotations
 
+import asyncio
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from zesb.ingest import ingest_sample, probe_video_duration
+from zesb.ingest import MediaReadError, ingest_sample, probe_video_duration
 from zesb.schemas import (
+    UNREADABLE_SHA256,
     BenchmarkConfig,
     CascadeResult,
     DatasetSample,
@@ -73,87 +76,47 @@ def review_window_seconds(
 
 def pool_video_outcomes(
     outcomes: list[FrameOutcome],
-    window_sec: float,
     positive_threshold: float,
 ) -> tuple[VerdictStatus, float, list[str], TriggeredStage, list[float]]:
-    """Aggregate frame predictions via sliding-window max pooling."""
+    """Aggregate frame predictions by taking the maximum frame risk.
+
+    Pooling fails closed: media is SAFE only when every sampled frame was scored. An unscored
+    frame turns an otherwise unflagged item into ERROR, which routes it to human review.
+    """
     if not outcomes:
-        return VerdictStatus.SAFE, 0.0, [], "NONE", []
+        return VerdictStatus.ERROR, 0.0, [], "NONE", []
 
     ordered = sorted(outcomes, key=lambda item: item.timestamp_sec)
+    verdicts = {item.prediction.verdict for item in ordered}
+    risk_score = max(item.prediction.risk_score for item in ordered)
+    peaks = [o for o in ordered if abs(o.prediction.risk_score - risk_score) <= 1e-9]
+    stage = max((o.triggered_stage for o in peaks), key=_STAGE_PRIORITY.__getitem__)
+    if stage == "NONE":
+        stage = max((o.triggered_stage for o in ordered), key=_STAGE_PRIORITY.__getitem__)
+    categories = {
+        category
+        for o in ordered
+        if o.prediction.verdict in _REVIEW_VERDICTS or o.prediction.risk_score >= positive_threshold
+        for category in o.prediction.predicted_categories
+    }
 
-    best_window_score = -1.0
-    for idx, anchor in enumerate(ordered):
-        end_t = anchor.timestamp_sec + window_sec
-        window_max = anchor.prediction.risk_score
-        for follower in ordered[idx + 1 :]:
-            if follower.timestamp_sec > end_t:
-                break
-            window_max = max(window_max, follower.prediction.risk_score)
-        best_window_score = max(best_window_score, window_max)
-
-    video_risk_score = min(1.0, max(0.0, best_window_score))
-
-    category_union: set[str] = set()
-    peak_timestamps: list[float] = []
-    has_sensitive = False
-    has_blocked = False
-    has_refused = False
-    has_error = False
-    best_stage: TriggeredStage = "NONE"
-
-    for item in ordered:
-        pred = item.prediction
-        if pred.verdict == VerdictStatus.SENSITIVE:
-            has_sensitive = True
-        elif pred.verdict == VerdictStatus.PROVIDER_BLOCKED:
-            has_blocked = True
-        elif pred.verdict == VerdictStatus.MODEL_REFUSED:
-            has_refused = True
-        elif pred.verdict == VerdictStatus.ERROR:
-            has_error = True
-
-        if pred.risk_score >= positive_threshold or pred.verdict in {
-            VerdictStatus.SENSITIVE,
-            VerdictStatus.PROVIDER_BLOCKED,
-            VerdictStatus.MODEL_REFUSED,
-        }:
-            category_union.update(pred.predicted_categories)
-
-        if abs(pred.risk_score - video_risk_score) <= 1e-9:
-            peak_timestamps.append(item.timestamp_sec)
-            if _STAGE_PRIORITY[item.triggered_stage] > _STAGE_PRIORITY[best_stage]:
-                best_stage = item.triggered_stage
-
-    if best_stage == "NONE":
-        for item in ordered:
-            if _STAGE_PRIORITY[item.triggered_stage] > _STAGE_PRIORITY[best_stage]:
-                best_stage = item.triggered_stage
-
-    if has_sensitive or video_risk_score >= positive_threshold:
-        verdict = (
-            VerdictStatus.PROVIDER_BLOCKED
-            if has_blocked and not has_sensitive
-            else VerdictStatus.MODEL_REFUSED
-            if has_refused and not has_sensitive
-            else VerdictStatus.SENSITIVE
-        )
-    elif has_blocked:
+    if VerdictStatus.SENSITIVE in verdicts:
+        verdict = VerdictStatus.SENSITIVE
+    elif VerdictStatus.PROVIDER_BLOCKED in verdicts:
         verdict = VerdictStatus.PROVIDER_BLOCKED
-    elif has_refused:
+    elif VerdictStatus.MODEL_REFUSED in verdicts:
         verdict = VerdictStatus.MODEL_REFUSED
-    elif has_error and all(o.prediction.verdict == VerdictStatus.ERROR for o in ordered):
+    elif risk_score >= positive_threshold:
+        verdict = VerdictStatus.SENSITIVE
+    elif VerdictStatus.ERROR in verdicts:
         verdict = VerdictStatus.ERROR
     else:
         verdict = VerdictStatus.SAFE
+    return verdict, risk_score, sorted(categories), stage, [o.timestamp_sec for o in peaks]
 
-    return (
-        verdict,
-        video_risk_score,
-        sorted(category_union),
-        best_stage,
-        peak_timestamps,
-    )
+
+def _elapsed_ms(start_ns: int) -> float:
+    return (time.perf_counter_ns() - start_ns) / 1_000_000.0
 
 
 class CascadeRunner:
@@ -246,36 +209,36 @@ class CascadeRunner:
         sample: DatasetSample,
         media_root: Path,
     ) -> CascadeResult:
-        """Ingest one manifest sample, evaluate retained frames, and pool results."""
-        start_ns = time.perf_counter_ns()
-        sha256, candidates = ingest_sample(
-            sample=sample,
-            media_root=media_root,
-            config=self.config.ingest,
-        )
+        """Ingest one manifest sample, evaluate retained frames, and pool results.
 
-        outcomes: list[FrameOutcome] = []
-        for frame in candidates:
-            outcomes.append(await self.evaluate_frame(frame))
+        A sample that cannot be read or scored yields an ERROR result with an opaque
+        ``error_code``, so one bad file neither ends the run nor reveals its path.
+        """
+        start_ns = time.perf_counter_ns()
+        try:
+            sha256, candidates = await asyncio.to_thread(
+                ingest_sample, sample, media_root, self.config.ingest
+            )
+            outcomes = [await self.evaluate_frame(frame) for frame in candidates]
+            duration_sec = 0.0
+            if sample.media_type == MediaType.VIDEO:
+                duration_sec = max(
+                    probe_video_duration(sample.resolve_media_path(media_root)),
+                    max((o.timestamp_sec for o in outcomes), default=0.0),
+                )
+        except MediaReadError as exc:
+            return self._error_result(sample, exc.code, start_ns)
+        except Exception as exc:
+            return self._error_result(sample, f"internal_{type(exc).__name__}", start_ns)
 
         verdict, risk_score, predicted_cats, triggered_stage, peak_ts = pool_video_outcomes(
             outcomes=outcomes,
-            window_sec=self.config.cascade.window_sec,
             positive_threshold=self.config.cascade.positive_threshold,
         )
-        duration_sec = 0.0
-        review_sec = 0.0
-        if sample.media_type == MediaType.VIDEO:
-            last_ts = max((o.timestamp_sec for o in outcomes), default=0.0)
-            duration_sec = max(probe_video_duration(sample.resolve_media_path(media_root)), last_ts)
-            review_sec = review_window_seconds(
-                outcomes=outcomes,
-                window_sec=self.config.cascade.window_sec,
-                positive_threshold=self.config.cascade.positive_threshold,
-                duration_sec=duration_sec,
-            )
-        elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
-
+        error_code = None
+        if verdict == VerdictStatus.ERROR:
+            codes = (o.prediction.provider_code for o in outcomes)
+            error_code = next((code for code in codes if code), "unscored_frame")
         return CascadeResult(
             sample_id=sample.sample_id,
             media_sha256=sha256,
@@ -287,7 +250,56 @@ class CascadeRunner:
             predicted_categories=predicted_cats,
             triggered_stage=triggered_stage,
             peak_timestamps_sec=peak_ts,
-            latency_ms=elapsed_ms,
+            latency_ms=_elapsed_ms(start_ns),
             media_duration_sec=duration_sec,
-            review_window_sec=review_sec,
+            review_window_sec=review_window_seconds(
+                outcomes=outcomes,
+                window_sec=self.config.cascade.window_sec,
+                positive_threshold=self.config.cascade.positive_threshold,
+                duration_sec=duration_sec,
+            )
+            if sample.media_type == MediaType.VIDEO
+            else 0.0,
+            error_code=error_code,
         )
+
+    @staticmethod
+    def _error_result(sample: DatasetSample, code: str, start_ns: int) -> CascadeResult:
+        return CascadeResult(
+            sample_id=sample.sample_id,
+            media_sha256=UNREADABLE_SHA256,
+            ground_truth=sample.ground_truth,
+            true_categories=list(sample.categories),
+            hard_negative_tag=sample.hard_negative_tag,
+            verdict=VerdictStatus.ERROR,
+            risk_score=0.0,
+            triggered_stage="NONE",
+            latency_ms=_elapsed_ms(start_ns),
+            error_code=code,
+        )
+
+    async def evaluate_samples(
+        self,
+        samples: Sequence[DatasetSample],
+        media_root: Path,
+        concurrency: int = 8,
+        on_result: Callable[[CascadeResult], None] | None = None,
+    ) -> list[CascadeResult]:
+        """Evaluate samples with bounded concurrency; results keep the manifest order."""
+        gate = asyncio.Semaphore(concurrency)
+
+        async def run(sample: DatasetSample) -> CascadeResult:
+            async with gate:
+                result = await self.evaluate_sample(sample, media_root)
+            if on_result is not None:
+                on_result(result)
+            return result
+
+        return list(await asyncio.gather(*(run(sample) for sample in samples)))
+
+    async def aclose(self) -> None:
+        """Release network clients held by the stage adapters."""
+        for stage in (self.hash_stage, self.classifier_stage, self.vlm_stage):
+            close = getattr(stage, "aclose", None)
+            if close is not None:
+                await close()

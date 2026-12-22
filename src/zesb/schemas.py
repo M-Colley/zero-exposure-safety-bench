@@ -20,6 +20,13 @@ from pydantic import (
 
 STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True)
 
+# Digest recorded for media that could not be read, so results stay schema-valid without a file.
+UNREADABLE_SHA256 = "0" * 64
+
+
+class SafeError(ValueError):
+    """Error whose message holds no media path, file name or content and may be printed."""
+
 
 class MediaType(StrEnum):
     """Supported media asset types."""
@@ -43,6 +50,9 @@ class VerdictStatus(StrEnum):
     PROVIDER_BLOCKED = "PROVIDER_BLOCKED"
     MODEL_REFUSED = "MODEL_REFUSED"
     ERROR = "ERROR"
+
+
+ErrorType = Literal["FALSE_POSITIVE", "FALSE_NEGATIVE", "BLOCKED_OR_REFUSED", "RUNTIME_ERROR"]
 
 
 def _clamp_unit_score(value: float) -> float:
@@ -130,6 +140,7 @@ class CascadeResult(BaseModel):
     latency_ms: float = Field(ge=0.0)
     media_duration_sec: float = Field(default=0.0, ge=0.0)
     review_window_sec: float = Field(default=0.0, ge=0.0)
+    error_code: str | None = None
 
     @field_validator("risk_score", mode="before")
     @classmethod
@@ -144,17 +155,13 @@ class SanitizedErrorRecord(BaseModel):
 
     sample_id: str = Field(min_length=1)
     media_sha256: str = Field(min_length=64, max_length=64)
-    error_type: Literal[
-        "FALSE_POSITIVE",
-        "FALSE_NEGATIVE",
-        "BLOCKED_OR_REFUSED",
-        "RUNTIME_ERROR",
-    ]
+    error_type: ErrorType
     ground_truth: GroundTruthState
     risk_score: float
     predicted_categories: list[str] = Field(default_factory=list)
     true_categories: list[str] = Field(default_factory=list)
     hard_negative_tag: str | None = None
+    error_code: str | None = None
     safe_blurred_jpeg_b64: str | None = None
 
     @field_validator("risk_score", mode="before")
@@ -216,6 +223,7 @@ class IngestConfig(BaseModel):
     scene_threshold: float = Field(default=27.0, gt=0.0)
     min_fps: float = Field(default=1.0, gt=0.0)
     dedup_hamming_threshold: int = Field(default=4, ge=0, le=64)
+    min_decoded_fraction: float = Field(default=0.95, ge=0.0, le=1.0)
 
 
 class CascadeConfig(BaseModel):

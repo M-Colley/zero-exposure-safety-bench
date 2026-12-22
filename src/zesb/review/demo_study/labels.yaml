@@ -1,0 +1,9 @@
+name: demo_shapes
+version: "1.0"
+labels:
+  - {id: circle, name: Circle, target: true}
+  - {id: triangle, name: Triangle, target: false}
+  - {id: square, name: Square, target: true}
+  - {id: pentagon, name: Pentagon, target: false}
+  - {id: star, name: Star, target: true}
+  - {id: cross, name: Cross, target: false}
