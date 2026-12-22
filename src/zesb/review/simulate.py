@@ -65,7 +65,8 @@ class Reviewer:
         noise = float(self.rng.normal())
         ascribed = self.right / (self.right + self.wrong) if setup.show_advice else 0.5
         if setup.show_advice and setup.show_uncertainty:
-            ascribed = min(ascribed, 0.6) if uncertain else 0.5 + 0.5 * (2 * ascribed - 1) ** 0.7
+            certain = 0.5 + 0.5 * max(2 * ascribed - 1, 0.0) ** 0.7
+            ascribed = min(ascribed, 0.6) if uncertain else certain
         prior = math.log(ascribed / (1 - ascribed)) * (1 if advised_flag else -1)
 
         def evidence(d: float) -> float:

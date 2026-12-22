@@ -19,7 +19,7 @@ from PIL import Image
 from tests.conftest import make_geometric_scene_rgb
 
 from zesb.review.advice import Advice, benchmark, build_advice, plausible_sets
-from zesb.review.config import BlockPlan, DesignSpace, Payment
+from zesb.review.config import BlockPlan, DesignSpace, Payment, Setup
 from zesb.review.demo import demo_scale
 from zesb.review.feedback import LoopSettings, ReviewRates, run_loop
 from zesb.review.items import Item, LabelSet, prepare_food, read_items
@@ -33,6 +33,7 @@ from zesb.review.masking import (
 from zesb.review.models import calibrate_masks, softmax
 from zesb.review.sampling import ItemPool, cell_counts, cell_of
 from zesb.review.sheets import apply_audit, write_audit
+from zesb.review.simulate import Reviewer
 from zesb.schemas import SafeError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -165,6 +166,15 @@ def test_styles_offer_only_strengths_that_they_can_produce() -> None:
     assert len(limited.setups()) == 2 + 4 + 5 + 5
     with pytest.raises(ValueError, match="at least two strengths"):
         space.within(scale.reachable | {MaskStyle.LINES: (0.9, 1.0)})
+
+
+def test_simulated_reviewer_can_lose_all_trust_in_the_ai() -> None:
+    reviewer = Reviewer(np.random.default_rng(0))
+    reviewer.right, reviewer.wrong = 1.0, 4.0
+    setup = Setup(style=MaskStyle.BLUR, strength=0.5, show_uncertainty=True, reveal_cost=5)
+    for _ in range(50):
+        flagged, _, time_ms = reviewer.review(setup, 0.4, True, False, uncertain=False)
+        assert isinstance(flagged, bool) and time_ms > 0
 
 
 def test_unmasked_style_returns_the_photo_with_full_detail() -> None:
