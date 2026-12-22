@@ -1,0 +1,43 @@
+# Benign stand-in for harmful content. A model names the dish and the fixed list decides whether
+# to flag it. The 34 dishes occur in Food-101 and in UECFood-256 and have an unambiguous status.
+# Left out: Caesar salad (croutons) and spring rolls (wheat or rice paper).
+# Targets are dishes whose usual recipe contains wheat. The list defines the correct decision.
+# It gives no dietary advice.
+name: food_targets
+version: "1.0"
+prompt: "a photo of {}, a type of food."
+labels:
+  - {id: apple_pie, name: Apple pie, target: true, uecfood256: 162}
+  - {id: cheesecake, name: Cheesecake, target: true, uecfood256: 119}
+  - {id: churros, name: Churros, target: true, uecfood256: 225}
+  - {id: club_sandwich, name: Sandwich, target: true, uecfood256: 19}
+  - {id: donuts, name: Doughnut, target: true, uecfood256: 161}
+  - {id: french_toast, name: French toast, target: true, uecfood256: 126}
+  - {id: gyoza, name: Gyoza, target: true, uecfood256: 42}
+  - {id: hamburger, name: Hamburger, target: true, uecfood256: 17}
+  - {id: hot_dog, name: Hot dog, target: true, uecfood256: 97}
+  - {id: lasagna, name: Lasagne, target: true, uecfood256: 153}
+  - {id: pancakes, name: Pancakes, target: true, uecfood256: 114}
+  - {id: pizza, name: Pizza, target: true, uecfood256: 18}
+  - {id: ramen, name: Ramen, target: true, uecfood256: 23}
+  - {id: spaghetti_bolognese, name: Spaghetti bolognese, target: true, uecfood256: 84}
+  - {id: strawberry_shortcake, name: Strawberry shortcake, target: true, uecfood256: 120}
+  - {id: takoyaki, name: Takoyaki, target: true, uecfood256: 29}
+  - {id: tiramisu, name: Tiramisu, target: true, uecfood256: 117}
+  - {id: waffles, name: Waffles, target: true, uecfood256: 118}
+  - {id: bibimbap, name: Bibimbap, target: false, uecfood256: 11}
+  - {id: chicken_wings, name: Chicken wings, target: false, uecfood256: 197}
+  - {id: french_fries, name: Chips, target: false, uecfood256: 98}
+  - {id: fried_rice, name: Fried rice, target: false, uecfood256: 9}
+  - {id: grilled_salmon, name: Grilled salmon, target: false, uecfood256: 46}
+  - {id: hot_and_sour_soup, name: Hot and sour soup, target: false, uecfood256: 256}
+  - {id: miso_soup, name: Miso soup, target: false, uecfood256: 36}
+  - {id: nachos, name: Nachos, target: false, uecfood256: 149}
+  - {id: omelette, name: Omelette, target: false, uecfood256: 40}
+  - {id: paella, name: Paella, target: false, uecfood256: 110}
+  - {id: pho, name: Pho, target: false, uecfood256: 206}
+  - {id: risotto, name: Risotto, target: false, uecfood256: 123}
+  - {id: sashimi, name: Sashimi, target: false, uecfood256: 48}
+  - {id: steak, name: Steak, target: false, uecfood256: 61}
+  - {id: sushi, name: Sushi, target: false, uecfood256: 7}
+  - {id: tacos, name: Tacos, target: false, uecfood256: 148}

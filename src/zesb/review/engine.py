@@ -1,0 +1,458 @@
+"""Flow of the study, independent of the web server.
+
+The engine decides which screen a participant sees next from what the store holds. A reload or a
+lost connection therefore continues at the same trial, and the browser never learns the correct
+decision, the condition name, or the original photo before it is revealed.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import secrets
+import threading
+from collections import defaultdict
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from functools import cached_property
+from pathlib import Path
+from typing import Any, NamedTuple
+
+import cv2
+import numpy as np
+import torch
+import yaml
+from markdown_it import MarkdownIt
+
+from zesb.review.advice import Advice
+from zesb.review.config import BlockPlan, Setup, StudyConfig
+from zesb.review.items import LabelSet, read_items
+from zesb.review.masking import MaskScale, MaskStyle
+from zesb.review.models import read_rgb, read_segments
+from zesb.review.optimise import BlockResult, GroupModel, Selection, propose
+from zesb.review.sampling import ItemPool, supply
+from zesb.review.store import StudyStore, now
+from zesb.schemas import SafeError
+
+UNMASKED = Setup(style=MaskStyle.NONE)
+PRACTICE = Setup(style=MaskStyle.BLUR, strength=0.3, show_uncertainty=True, reveal_cost=5)
+CONDITIONS = ("unmasked", "standard", "group", "personal")
+WILLIAMS_SQUARE = ((0, 1, 3, 2), (1, 2, 0, 3), (2, 3, 1, 0), (3, 0, 2, 1))
+"""Orders of four conditions where each follows each other condition once."""
+TIME_LIMITS_MS = (200.0, 60_000.0)
+"""Decision times are limited to this range before they enter the optimiser."""
+
+
+class Step(NamedTuple):
+    """One entry of a participant's schedule."""
+
+    name: str
+    kind: str
+    session: int
+    block: int = -1
+
+
+class Engine:
+    """Study logic over one data folder and one store."""
+
+    def __init__(self, config: StudyConfig, store: StudyStore, pilot: bool = False) -> None:
+        # The models are small. Several threads slow them down by orders of magnitude on a
+        # machine that is busy with other work.
+        torch.set_num_threads(1)
+        self.config = config
+        self.store = store
+        self.pilot = pilot
+        self.labels = LabelSet.load(config.labels)
+        self.scale = MaskScale.load(config.data / "mask_scale.json")
+        advice = [
+            Advice.model_validate_json(line)
+            for line in (config.data / "advice.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        self.pool = ItemPool(advice)
+        self.files = {i.item_id: i.file for i in read_items(config.data / "items.jsonl")}
+        self._locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
+        self._optimiser = threading.Semaphore(1)
+        self._check_content()
+
+    def _check_content(self) -> None:
+        """Read every text and photo reference now, so gaps appear before participants do."""
+        try:
+            for step in self.schedule:
+                if step.kind == "text":
+                    self._text(step.name)
+                elif step.kind != "block":
+                    self._form(step)
+            for name in ("wait", "closed", "expired", "finished"):
+                self._text(name)
+        except (OSError, yaml.YAMLError, TypeError) as exc:
+            raise SafeError(f"Study texts are incomplete or invalid: {exc}") from None
+        missing = [
+            item_id
+            for item_id in self.pool.by_id
+            if item_id not in self.files
+            or not (self.config.data / "media" / self.files[item_id]).is_file()
+        ]
+        if missing:
+            raise SafeError(f"{len(missing)} items with advice have no photo")
+        supply(self.config, self.pool)
+
+    # Schedule
+
+    @cached_property
+    def schedule(self) -> list[Step]:
+        """All steps of both sessions in order."""
+        first, second = self.config.session_1, self.config.session_2
+        steps = [Step("consent", "consent", 1), Step("intro_1", "text", 1)]
+        steps += [Step("practice_1", "block", 1, 100)]
+        steps += [Step(f"block_1_{b}", "block", 1, b) for b in range(first.blocks + 1)]
+        steps += [Step("about", "form", 1), Step("end_1", "text", 1)]
+        steps += [Step("intro_2", "text", 2), Step("practice_2", "block", 2, 100)]
+        for b in range(len(CONDITIONS) * len(second.phases)):
+            steps += [Step(f"block_2_{b}", "block", 2, b), Step(f"trust_{b}", "survey", 2, b)]
+        return [*steps, Step("closing", "form", 2), Step("debrief", "text", 2)]
+
+    def current(self, code: str) -> Step | None:
+        """First unfinished step, or None when the study is complete."""
+        done = set(self.store.finished_steps(code))
+        rows = self.store.all(
+            "SELECT session, block FROM blocks WHERE code = ? AND finished IS NOT NULL", code
+        )
+        finished = {(row["session"], row["block"]) for row in rows}
+        for step in self.schedule:
+            if step.kind == "block":
+                if (step.session, step.block) not in finished:
+                    return step
+            elif step.name not in done:
+                return step
+        return None
+
+    def opening(self, code: str) -> tuple[datetime, datetime] | None:
+        """Window for session 2, or None before session 1 is complete."""
+        finished = self.store.finished_steps(code).get("end_1")
+        if finished is None:
+            return None
+        end = datetime.fromisoformat(finished)
+        plan = self.config.session_2
+        return end + timedelta(days=plan.earliest_day), end + timedelta(days=plan.latest_day)
+
+    def screen(self, code: str) -> dict[str, Any]:
+        """Description of what the browser shows next."""
+        with self._locks[code]:
+            self.store.participant(code, self.pilot)
+            step = self.current(code)
+            if step is None:
+                return self._text("finished", final=True)
+            frozen = self.store.one("SELECT 1 FROM frozen LIMIT 1") is not None
+            if step.session == 1 and frozen:
+                return self._text("closed", final=True)
+            if step.session == 2:
+                window = self.opening(code)
+                assert window is not None
+                if now() > window[1] and step.name == "intro_2":
+                    return self._text("expired", final=True)
+                if now() < window[0] or not frozen:
+                    return self._text("wait", final=True, day=f"{window[0]:%A %d %B}")
+            if step.kind == "block":
+                return self._block(code, step)
+            if step.kind == "text":
+                return self._text(step.name, points=self.points(code, step.session))
+            return {"screen": step.kind, "step": step.name, **self._form(step)}
+
+    # Content
+
+    def _read(self, name: str) -> str:
+        return (self.config.texts / name).read_text(encoding="utf-8")
+
+    def _text(self, step: str, final: bool = False, **values: Any) -> dict[str, Any]:
+        targets = ", ".join(label.name for label in self.labels.labels if label.target)
+        source = self._read(f"{step}.md")
+        for key, value in {**values, "targets": targets}.items():
+            source = source.replace("{" + key + "}", str(value))
+        html = MarkdownIt().render(source)
+        return {"screen": "text", "step": step, "html": html, "final": final}
+
+    def _form(self, step: Step) -> dict[str, Any]:
+        name = "trust" if step.kind == "survey" else step.name
+        content: dict[str, Any] = yaml.safe_load(self._read(f"{name}.yaml"))
+        if "intro" in content:
+            content["intro"] = MarkdownIt().render(content["intro"])
+        if step.kind == "survey" and step.block != self._check_block:
+            content["items"] = [i for i in content["items"] if "expected" not in i]
+        for item in content.get("items", []):
+            item.pop("expected", None)
+        return content
+
+    @cached_property
+    def _check_block(self) -> int:
+        """Block whose questionnaire holds the attention check."""
+        return len(CONDITIONS) * len(self.config.session_2.phases) // 2
+
+    # Blocks
+
+    def _block(self, code: str, step: Step) -> dict[str, Any]:
+        row = self.store.one(
+            "SELECT * FROM blocks WHERE code=? AND session=? AND block=?",
+            code,
+            step.session,
+            step.block,
+        )
+        if row is None:
+            self._create_block(code, step)
+            row = self.store.one(
+                "SELECT * FROM blocks WHERE code=? AND session=? AND block=?",
+                code,
+                step.session,
+                step.block,
+            )
+        assert row is not None
+        with self.store.write() as db:
+            db.execute(
+                "UPDATE blocks SET served = served + 1 WHERE code=? AND session=? AND block=?",
+                (code, step.session, step.block),
+            )
+        setup = Setup.model_validate_json(row["setup"])
+        trials = self.store.all(
+            "SELECT * FROM trials WHERE code=? AND session=? AND block=? ORDER BY trial",
+            code,
+            step.session,
+            step.block,
+        )
+        blocks = [s for s in self.schedule if s.kind == "block" and s.session == step.session]
+        return {
+            "screen": "block",
+            "step": step.name,
+            "practice": row["phase"] == "practice",
+            "style": setup.style.value,
+            "reveal_cost": setup.reveal_cost,
+            "show_uncertainty": setup.show_uncertainty,
+            "points": self.config.points.model_dump(),
+            "targets": [label.name for label in self.labels.labels if label.target],
+            "position": blocks.index(step) + 1,
+            "blocks": len(blocks),
+            "total": len(trials),
+            "trials": [
+                self._trial_view(trial, setup) for trial in trials if trial["answered_at"] is None
+            ],
+        }
+
+    def _trial_view(self, trial: Any, setup: Setup) -> dict[str, Any]:
+        advice = self.pool.by_id[trial["item_id"]]
+
+        def named(label_id: str) -> dict[str, Any]:
+            label = self.labels[label_id]
+            return {"name": label.name, "flag": label.target}
+
+        view: dict[str, Any] = {
+            "token": trial["token"],
+            "number": trial["trial"] + 1,
+            "advice": named(advice.advised_label),
+            "revealed": trial["revealed_at"] is not None,
+        }
+        if setup.show_uncertainty:
+            view["uncertain"] = advice.uncertain
+            view["plausible"] = [named(label) for label in advice.plausible[1:]]
+        return view
+
+    def _create_block(self, code: str, step: Step) -> None:
+        phase, condition, setup, plan = self._plan(code, step)
+        person = self.store.participant(code)
+        rng = np.random.default_rng([self.config.seed, person["number"], step.session, step.block])
+        items = self.pool.draw(
+            plan, rng, seen=self.store.items_seen(code), usage=self.store.item_usage()
+        )
+        block = {
+            "code": code,
+            "session": step.session,
+            "block": step.block,
+            "phase": phase,
+            "condition": condition,
+            "setup": setup.model_dump_json(),
+            "visible_detail": self.scale.visible_detail(setup.style, setup.strength),
+            "started": now().isoformat(),
+        }
+        trials = [
+            {
+                "token": secrets.token_urlsafe(16),
+                "code": code,
+                "session": step.session,
+                "block": step.block,
+                "trial": number,
+                "item_id": a.item_id,
+                "source": a.source,
+                "label": a.label,
+                "target": self.labels[a.label].target,
+                "advised_label": a.advised_label,
+                "advised_flag": a.advised_flag,
+                "advice_correct": a.decision_correct,
+                "uncertain": a.uncertain,
+                "set_size": len(a.plausible),
+            }
+            for number, a in enumerate(items)
+        ]
+        self.store.add_block(block, trials)
+
+    def _plan(self, code: str, step: Step) -> tuple[str, str, Setup, BlockPlan]:
+        if step.block == 100:
+            return "practice", "practice", PRACTICE, self.config.practice
+        if step.session == 1:
+            if step.block == 0:
+                return "baseline", "unmasked", UNMASKED, self.config.session_1.block
+            history = self.block_results(code)[1:]
+            person = self.store.participant(code)
+            with self._optimiser:
+                setup, phase = propose(
+                    history, self.config.session_1, seed=self.config.seed + 1000 * person["number"]
+                )
+            return phase, "optimisation", setup, self.config.session_1.block
+        half, position = divmod(step.block, len(CONDITIONS))
+        number = self.store.test_order(code)
+        # The order changes between phases, and all pairs of orders occur equally often.
+        order = WILLIAMS_SQUARE[(number // len(CONDITIONS) ** half) % len(CONDITIONS)]
+        condition = CONDITIONS[order[position]]
+        return (
+            f"phase_{half + 1}",
+            condition,
+            self.setup_for(code, condition),
+            self.config.session_2.phases[half],
+        )
+
+    def setup_for(self, code: str, condition: str) -> Setup:
+        """Setup of a session 2 condition for one participant."""
+        if condition == "unmasked":
+            return UNMASKED
+        if condition == "standard":
+            return self.config.session_2.standard
+        name = "group" if condition == "group" else code
+        row = self.store.one("SELECT selection FROM frozen WHERE name = ?", name)
+        if row is None:
+            raise SafeError("No frozen setup exists for this participant")
+        return Selection.model_validate_json(row["selection"]).chosen.setup
+
+    # Results
+
+    def block_results(self, code: str) -> list[BlockResult]:
+        """Finished blocks of session 1 without practice, in order."""
+        rows = self.store.all(
+            "SELECT * FROM blocks WHERE code = ? AND session = 1 AND block < 100 "
+            "AND finished IS NOT NULL ORDER BY block",
+            code,
+        )
+        results = []
+        for row in rows:
+            trials = self.store.all(
+                "SELECT correct, revealed_at, time_ms FROM trials "
+                "WHERE code = ? AND session = 1 AND block = ?",
+                code,
+                row["block"],
+            )
+            times = np.log(np.clip([t["time_ms"] for t in trials], *TIME_LIMITS_MS) / 1000.0)
+            results.append(
+                BlockResult(
+                    setup=Setup.model_validate_json(row["setup"]),
+                    block=row["block"],
+                    trials=len(trials),
+                    correct=sum(t["correct"] for t in trials),
+                    revealed=sum(t["revealed_at"] is not None for t in trials),
+                    log_time_mean=float(times.mean()),
+                    log_time_sd=float(times.std(ddof=1)) if len(times) > 1 else 0.5,
+                    visible_detail=row["visible_detail"],
+                )
+            )
+        return results
+
+    def points(self, code: str, session: int) -> int:
+        """Points of a session after reveal costs, never below zero."""
+        rows = self.store.all(
+            "SELECT t.points, t.revealed_at, b.setup FROM trials t JOIN blocks b "
+            "USING(code, session, block) WHERE t.code = ? AND t.session = ? "
+            "AND b.phase != 'practice' AND t.answered_at IS NOT NULL",
+            code,
+            session,
+        )
+        total = 0
+        for row in rows:
+            cost = json.loads(row["setup"])["reveal_cost"] if row["revealed_at"] else 0
+            total += row["points"] - cost
+        return max(total, 0)
+
+    def _open_trial(self, code: str, token: str) -> Any:
+        row = self.store.one("SELECT * FROM trials WHERE token = ? AND code = ?", token, code)
+        if row is None:
+            raise SafeError("Unknown trial")
+        return row
+
+    def reveal(self, code: str, token: str, time_ms: float) -> None:
+        """Register that the participant asks for the original photo."""
+        self._open_trial(code, token)
+        self.store.reveal(token, _milliseconds(time_ms))
+
+    def answer(
+        self, code: str, token: str, flagged: bool, time_ms: float, hidden_ms: float
+    ) -> dict[str, Any]:
+        """Store a decision. Only practice trials return whether it was correct."""
+        trial = self._open_trial(code, token)
+        target = bool(trial["target"])
+        correct = flagged == target
+        points = self.config.points
+        earned = points.correct if correct else points.miss if target else points.false_alarm
+        self.store.answer(
+            token, flagged, correct, earned, _milliseconds(time_ms), _milliseconds(hidden_ms)
+        )
+        if trial["block"] != 100:
+            return {}
+        label = self.labels[trial["label"]]
+        return {"correct": correct, "name": label.name, "flag": label.target}
+
+    def submit(self, code: str, step: str, answers: dict[str, Any]) -> None:
+        """Complete the current step if it is the submitted one; ignore repeated submissions."""
+        with self._locks[code]:
+            self.store.participant(code, self.pilot)
+            current = self.current(code)
+            if current is not None and current.name == step and current.kind != "block":
+                self.store.finish_step(code, step, answers)
+
+    def photo(self, code: str, token: str, original: bool) -> bytes:
+        """JPEG of a trial. The original is available only after it was revealed."""
+        trial = self._open_trial(code, token)
+        if original and trial["revealed_at"] is None:
+            raise SafeError("The original has not been revealed")
+        rgb = read_rgb(self.config.data / "media" / self.files[trial["item_id"]])
+        if not original:
+            row = self.store.one(
+                "SELECT setup FROM blocks WHERE code=? AND session=? AND block=?",
+                code,
+                trial["session"],
+                trial["block"],
+            )
+            assert row is not None
+            setup = Setup.model_validate_json(row["setup"])
+            path = self.config.data / "segments" / f"{trial['item_id']}.png"
+            use_segments = setup.style is MaskStyle.SILHOUETTE and path.exists()
+            segments = read_segments(path) if use_segments else None
+            rgb = self.scale.apply(rgb, setup.style, setup.strength, segments)
+        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        return bytes(cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])[1])
+
+    def freeze(self, fit: Callable[..., GroupModel] = GroupModel) -> dict[str, Selection]:
+        """Choose the setups for session 2 from all complete session 1 data and lock them."""
+        rows = self.store.all("SELECT code FROM steps WHERE step = 'end_1' ORDER BY code")
+        data = {row["code"]: self.block_results(row["code"]) for row in rows}
+        if len(data) < 2:
+            raise SafeError("At least two participants must have completed session 1")
+        model = fit(self.config.session_1.space, data)
+        tolerance = self.config.accuracy_tolerance
+        chosen = {"group": model.select(tolerance)}
+        chosen |= {code: model.select(tolerance, person=code) for code in data}
+        self.store.freeze({name: s.model_dump_json() for name, s in chosen.items()})
+        return chosen
+
+
+def _milliseconds(value: float) -> float:
+    if not math.isfinite(value) or value < 0:
+        raise SafeError("Times must be positive numbers")
+    return min(float(value), 3_600_000.0)
+
+
+def open_engine(config_path: Path, instance: Path, pilot: bool = False) -> Engine:
+    """Engine for a configuration and an instance folder that holds the databases."""
+    return Engine(StudyConfig.load(config_path), StudyStore(instance / "study.sqlite"), pilot)

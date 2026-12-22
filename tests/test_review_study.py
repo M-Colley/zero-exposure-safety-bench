@@ -1,0 +1,365 @@
+"""Optimiser, web interface, and the complete study with simulated people."""
+
+from __future__ import annotations
+
+import csv
+from collections import Counter, defaultdict
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+pytest.importorskip("botorch")
+pytest.importorskip("fastapi")
+
+from starlette.testclient import TestClient
+
+from zesb.review import optimise
+from zesb.review.cli import simulate_study
+from zesb.review.config import Setup, StudyConfig
+from zesb.review.demo import create_demo
+from zesb.review.engine import CONDITIONS, WILLIAMS_SQUARE, Engine, open_engine
+from zesb.review.export import export_study, payment_rows
+from zesb.review.masking import MaskStyle
+from zesb.review.optimise import BlockResult, GroupModel, initial_setups, propose
+from zesb.review.server import create_app, normalise_email
+from zesb.review.store import IdentityStore
+from zesb.schemas import SafeError
+
+
+@pytest.fixture(scope="session")
+def demo_config(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return create_demo(tmp_path_factory.mktemp("demo"), per_label=160)
+
+
+class Site:
+    """A running study with helpers for one browser per person."""
+
+    def __init__(self, config: Path, instance: Path) -> None:
+        self.engine = open_engine(config, instance)
+        self.identity = IdentityStore(instance / "identity.sqlite")
+        self.codes: dict[str, str] = {}
+        self.app = create_app(
+            self.engine, self.identity, self.codes.__setitem__, secure_cookie=False
+        )
+
+    def login(self, email: str) -> TestClient:
+        client = TestClient(self.app)
+        assert client.post("/api/login", json={"email": email}).status_code == 200
+        body = {"email": email, "code": self.codes[email]}
+        assert client.post("/api/verify", json=body).status_code == 200
+        return client
+
+
+@pytest.fixture
+def site(demo_config: Path, tmp_path: Path) -> Site:
+    return Site(demo_config, tmp_path)
+
+
+def _finish(client: TestClient, step: str, **answers: Any) -> dict[str, Any]:
+    response = client.post("/api/step", json={"step": step, "answers": answers})
+    assert response.status_code == 200, response.text
+    result: dict[str, Any] = response.json()
+    return result
+
+
+def _start(site: Site, email: str = "ann@example.org") -> tuple[TestClient, dict[str, Any]]:
+    client = site.login(email)
+    _finish(client, "consent", agree="yes")
+    return client, _finish(client, "intro_1")
+
+
+# Access
+
+
+@pytest.mark.parametrize(
+    ("email", "expected"),
+    [
+        (" Ann.Lee+study@UCL.ac.uk ", "ann.lee@ucl.ac.uk"),
+        ("zc123@live.ucl.ac.uk", "zc123@live.ucl.ac.uk"),
+        ("ann@alumni.ucl.ac.uk", None),
+        ("ann@fakeucl.ac.uk", None),
+        ("ann@ucl.ac.uk.example.com", None),
+        ("@ucl.ac.uk", None),
+    ],
+)
+def test_only_eligible_addresses_are_accepted(email: str, expected: str | None) -> None:
+    domains, blocked = ["ucl.ac.uk"], ["alumni.ucl.ac.uk"]
+    if expected is None:
+        with pytest.raises(SafeError):
+            normalise_email(email, domains, blocked)
+    else:
+        assert normalise_email(email, domains, blocked) == expected
+
+
+def test_login_codes_expire_after_wrong_attempts_and_single_use(site: Site) -> None:
+    client = TestClient(site.app)
+    email = "ann@example.org"
+    assert client.get("/api/screen").status_code == 401
+    client.post("/api/login", json={"email": email})
+    code = site.codes[email]
+    wrong = f"{(int(code) + 1) % 10**6:06d}"
+    for _ in range(5):
+        assert client.post("/api/verify", json={"email": email, "code": wrong}).status_code == 400
+    assert client.post("/api/verify", json={"email": email, "code": code}).status_code == 400
+
+    other = site.login("bob@example.org")
+    used = {"email": "bob@example.org", "code": site.codes["bob@example.org"]}
+    assert other.post("/api/verify", json=used).status_code == 400
+
+
+def test_consent_is_required_and_personal_data_stay_separate(site: Site) -> None:
+    client = site.login("ann@example.org")
+    assert client.get("/api/screen").json()["screen"] == "consent"
+    assert client.post("/api/step", json={"step": "intro_1"}).status_code == 403
+    _, _ = _start(site, "bob@example.org")
+    site.engine.store.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    assert b"example.org" not in site.engine.store.path.read_bytes()
+
+
+# Trials
+
+
+def test_browser_never_receives_the_answer_or_an_unrevealed_original(site: Site) -> None:
+    client, screen = _start(site)
+    assert screen["screen"] == "block"
+    trial = screen["trials"][0]
+    row = site.engine.store.one("SELECT * FROM trials WHERE token = ?", trial["token"])
+    assert row is not None
+    text = str(screen)
+    assert row["item_id"] not in text
+    assert not {"condition", "phase", "label", "target", "correct", "source"} & (
+        set(screen) | set(trial)
+    )
+
+    token = trial["token"]
+    masked = client.get(f"/api/photo/{token}")
+    assert masked.headers["cache-control"] == "no-store"
+    assert client.get(f"/api/original/{token}").status_code == 400
+    client.post("/api/reveal", json={"token": token, "time_ms": 800})
+    original = client.get(f"/api/original/{token}")
+    assert original.status_code == 200
+    assert original.content != masked.content
+
+    stranger, _ = _start(site, "bob@example.org")
+    assert stranger.get(f"/api/photo/{token}").status_code == 400
+
+
+def test_first_answer_counts_and_a_reload_continues_at_the_next_trial(site: Site) -> None:
+    client, screen = _start(site)
+    token = screen["trials"][0]["token"]
+    row = site.engine.store.one("SELECT target FROM trials WHERE token = ?", token)
+    assert row is not None
+    right = bool(row["target"])
+    first = client.post("/api/answer", json={"token": token, "time_ms": 900, "flagged": right})
+    assert first.json()["correct"] is True  # practice gives feedback
+    client.post("/api/answer", json={"token": token, "time_ms": 1, "flagged": not right})
+    stored = site.engine.store.one("SELECT * FROM trials WHERE token = ?", token)
+    assert stored is not None
+    assert (stored["flagged"], stored["time_ms"], stored["points"]) == (right, 900, 10)
+
+    again = client.get("/api/screen").json()
+    assert [t["token"] for t in again["trials"]] == [t["token"] for t in screen["trials"][1:]]
+
+
+def test_main_trials_give_no_feedback(site: Site) -> None:
+    client, screen = _start(site)
+    for trial in screen["trials"]:
+        client.post("/api/answer", json={"token": trial["token"], "time_ms": 900, "flagged": True})
+    baseline = client.get("/api/screen").json()
+    assert (baseline["practice"], baseline["style"]) == (False, "none")
+    token = baseline["trials"][0]["token"]
+    body = {"token": token, "time_ms": 900, "flagged": True}
+    assert client.post("/api/answer", json=body).json() == {}
+
+
+# Optimiser
+
+
+def _result(setup: Setup, block: int, correct: int = 9, revealed: int = 0) -> BlockResult:
+    return BlockResult(
+        setup=setup,
+        block=block,
+        trials=10,
+        correct=correct,
+        revealed=revealed,
+        log_time_mean=1.4,
+        log_time_sd=0.4,
+        visible_detail=1.0 if setup.style is MaskStyle.NONE else 1.0 - 0.9 * setup.strength,
+    )
+
+
+def test_revealed_photos_count_as_full_exposure() -> None:
+    setup = Setup(style=MaskStyle.BLUR, strength=0.5)
+    assert _result(setup, 1).exposure == pytest.approx(0.55)
+    assert _result(setup, 1, revealed=10).exposure == 1.0
+    assert _result(setup, 1, revealed=4).exposure == pytest.approx(0.55 * 0.6 + 0.4)
+    assert _result(Setup(style=MaskStyle.NONE), 0).exposure == 1.0
+
+
+def test_initial_setups_cover_all_styles_and_differ_between_people(demo_config: Path) -> None:
+    space = StudyConfig.load(demo_config).session_1.space
+    orders = [[s.style for s in initial_setups(space, 8, seed)] for seed in range(40)]
+    assert all(Counter(order) == dict.fromkeys(space.styles, 2) for order in orders)
+    assert initial_setups(space, 8, 3) == initial_setups(space, 8, 3)
+    first = Counter(order[0] for order in orders)
+    assert len(first) == 4 and max(first.values()) < 20
+
+
+def test_model_proposal_is_reproducible_and_failure_falls_back(
+    demo_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = StudyConfig.load(demo_config).session_1
+    history = [
+        _result(setup, i + 1, correct=10 - round(5 * setup.strength))
+        for i, setup in enumerate(initial_setups(session.space, session.initial, 5))
+    ]
+    first = propose(history, session, seed=5)
+    assert first == propose(history, session, seed=5)
+    assert first[1] == "model" and first[0] in session.space.setups()
+
+    def fail(*_: Any) -> Setup:
+        raise RuntimeError("matrix is singular")
+
+    monkeypatch.setattr(optimise, "_model_based", fail)
+    setup, phase = propose(history, session, seed=5)
+    assert phase == "fallback" and setup in session.space.setups()
+
+
+def test_group_model_finds_the_strongest_mask_within_the_tolerance(demo_config: Path) -> None:
+    session = StudyConfig.load(demo_config).session_1
+    rng = np.random.default_rng(0)
+    data = {}
+    for person in range(12):
+        # Lines keep accuracy at all strengths; other styles lose it in proportion to strength.
+        setups = initial_setups(session.space, 16, person)
+        rows = [_result(Setup(style=MaskStyle.NONE), 0, correct=int(rng.binomial(10, 0.92)))]
+        for i, setup in enumerate(setups, start=1):
+            loss = 0.0 if setup.style is MaskStyle.LINES else 0.4 * setup.strength
+            rows.append(_result(setup, i, correct=int(rng.binomial(10, 0.92 - loss))))
+        data[f"P{person}"] = rows
+    model = GroupModel(session.space, data)
+    group = model.select(tolerance=0.08)
+    assert group.within_tolerance
+    assert group.chosen.setup.style is MaskStyle.LINES
+    assert group.chosen.setup.strength >= 0.75
+    assert group.chosen.accuracy >= group.required_accuracy
+    assert group.chosen in group.pareto
+    strict = model.select(tolerance=-0.5)
+    assert not strict.within_tolerance
+    assert strict.chosen.accuracy == max(e.accuracy for e in strict.pareto)
+
+
+# Complete study
+
+
+@pytest.fixture(scope="session")
+def completed(demo_config: Path, tmp_path_factory: pytest.TempPathFactory) -> tuple[Site, Path]:
+    site = Site(demo_config, tmp_path_factory.mktemp("instance"))
+    first, second = simulate_study(site.engine, site.identity, participants=5, seed=0)
+    assert first == {"wait": 5}
+    assert second == {"finished": 5}
+    out = tmp_path_factory.mktemp("export")
+    export_study(site.engine, out)
+    return site, out
+
+
+def _table(path: Path, delimiter: str = ",") -> list[dict[str, str]]:
+    with path.open(encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle, delimiter=delimiter))
+
+
+def test_exported_trials_follow_the_design(completed: tuple[Site, Path]) -> None:
+    site, out = completed
+    blocks = defaultdict(list)
+    seen = defaultdict(list)
+    for row in _table(out / "trials.csv"):
+        blocks[row["code"], row["session"], int(row["block"])].append(row)
+        seen[row["code"]].append(row["item_id"])
+    assert all(len(items) == len(set(items)) for items in seen.values())
+    for (_, _, block), rows in blocks.items():
+        plan = site.engine.config.practice if block == 100 else site.engine.config.session_1.block
+        assert len(rows) == plan.trials
+        assert sum(int(r["advice_correct"]) for r in rows) == plan.trials - plan.errors
+        assert sum(int(r["target"]) for r in rows) == plan.trials // 2
+        for r in rows:
+            assert int(r["correct"]) == int(r["flagged"] == r["target"])
+            assert (r["advised_flag"] == r["target"]) == (r["advice_correct"] == "1")
+
+
+def test_conditions_are_counterbalanced_and_use_the_frozen_setups(
+    completed: tuple[Site, Path],
+) -> None:
+    site, out = completed
+    orders = defaultdict(dict)
+    chosen = {r["code"]: r for r in _table(out / "setups.csv") if r["chosen"] == "1"}
+    for row in _table(out / "trials.csv"):
+        if row["session"] == "2" and row["block"] != "100":
+            orders[row["code"]][int(row["block"])] = row["condition"]
+            if row["condition"] in ("group", "personal"):
+                frozen = chosen["group" if row["condition"] == "group" else row["code"]]
+                assert (row["style"], row["strength"]) == (frozen["style"], frozen["strength"])
+    found = [tuple(order[b] for b in range(4)) for order in orders.values()]
+    allowed = {tuple(CONDITIONS[i] for i in row) for row in WILLIAMS_SQUARE}
+    assert set(found) == allowed  # five people cover all four orders
+    with pytest.raises(SafeError, match="already frozen"):
+        site.engine.freeze()
+
+
+def test_williams_square_balances_position_and_succession() -> None:
+    assert all(sorted(column) == [0, 1, 2, 3] for column in zip(*WILLIAMS_SQUARE, strict=True))
+    pairs = [(row[i], row[i + 1]) for row in WILLIAMS_SQUARE for i in range(3)]
+    assert len(set(pairs)) == 12
+
+
+def test_optimisation_log_and_payments(completed: tuple[Site, Path]) -> None:
+    site, out = completed
+    log = _table(out / "optimisation.csv", delimiter=";")
+    assert Counter(row["Phase"] for row in log) == {"sampling": 20, "optimization": 5}
+    volumes = defaultdict(list)
+    for row in log:
+        volumes[row["UserID"]].append(float(row["Hypervolume"]))
+    assert all(v == sorted(v) for v in volumes.values())
+    rows = payment_rows(site.engine, site.identity)
+    plan = site.engine.config.payment
+    assert len(rows) == 5
+    assert all(plan.session_1 + plan.session_2 < r["due"] <= plan.highest for r in rows)
+
+
+def test_withdrawal_deletes_all_responses(demo_config: Path, tmp_path: Path) -> None:
+    site = Site(demo_config, tmp_path)
+    client, _ = _start(site)
+    code = site.identity.withdraw("ann@example.org")
+    site.engine.store.delete(code)
+    for table in ("participants", "blocks", "trials", "steps", "answers"):
+        assert not site.engine.store.all(f"SELECT 1 FROM {table}")
+    assert client.get("/api/screen").status_code == 401
+
+
+def test_session_2_opens_only_inside_its_window(
+    demo_config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = StudyConfig.load(demo_config)
+    session_2 = config.session_2.model_copy(update={"earliest_day": 6, "latest_day": 12})
+    site = Site(demo_config, tmp_path)
+    engine = site.engine
+    engine.config = config.model_copy(update={"session_2": session_2})
+    code = "P1"
+    engine.store.participant(code)
+    for step in engine.schedule:
+        if step.session == 1 and step.kind != "block":
+            engine.store.finish_step(code, step.name)
+    monkeypatch.setattr(
+        Engine, "current", lambda self, c: next(s for s in self.schedule if s.session == 2)
+    )
+    real_now = __import__("zesb.review.store", fromlist=["now"]).now
+
+    def screen_after(days: float) -> str:
+        monkeypatch.setattr("zesb.review.engine.now", lambda: real_now() + timedelta(days=days))
+        return str(engine.screen(code)["step"])
+
+    assert screen_after(7) == "wait"  # the setups are not frozen yet
+    engine.store.freeze({"group": "{}"})
+    assert [screen_after(d) for d in (5, 7, 13)] == ["wait", "intro_2", "expired"]

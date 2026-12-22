@@ -1,0 +1,10 @@
+# Items of the subscale "Trust in Automation" of the TiA questionnaire by Moritz Körber (2019),
+# https://github.com/moritzkoerber/TiA_Trust_in_Automation_Questionnaire, licensed CC BY-SA 4.0.
+# This file is distributed under the same licence.
+intro: Please rate the AI in the block you have just finished.
+missing_option: true
+scale: [Strongly disagree, Rather disagree, Neither disagree nor agree, Rather agree, Strongly agree, No response]
+items:
+  - {id: T1, text: "I trust the system."}
+  - {id: T2, text: "I can rely on the system."}
+  - {id: check, text: Please select "Rather agree"., expected: 4}

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<title>Photo check</title>
+<style>
+body { font: 18px/1.5 system-ui; max-width: 44rem; margin: 1rem auto; }
+img { display: block; max-width: 100%; height: 400px; object-fit: contain; background: #f6f8fa; }
+button { font: inherit; padding: .5rem 1rem; margin: .3rem; }
+</style>
+</head>
+<body>
+<p id="progress"></p>
+<img id="photo" alt="Photo to check">
+<p>Which name fits the photo? Use the keys 1 to 4.</p>
+<div id="options"></div>
+<p><button id="back">Back</button><button id="download">Download ratings</button></p>
+<script id="items" type="application/json">ITEMS</script>
+<script>
+const items = JSON.parse(document.getElementById("items").textContent);
+const element = (id) => document.getElementById(id);
+const storageKey = `zesb-audit-${items.length}-${items[0].id}`;
+let ratings = {};
+try { ratings = JSON.parse(localStorage.getItem(storageKey)) || {}; } catch { /* storage is optional */ }
+let current = Math.max(items.findIndex((item) => !(item.id in ratings)), 0);
+
+function rate(choice) {
+  ratings[items[current].id] = choice;
+  try { localStorage.setItem(storageKey, JSON.stringify(ratings)); } catch { /* storage is optional */ }
+  current = Math.min(current + 1, items.length - 1);
+  show();
+}
+
+function show() {
+  const item = items[current];
+  element("progress").textContent = `${Object.keys(ratings).length} of ${items.length} rated`;
+  element("photo").src = `media/${item.file}`;
+  const choices = [...item.options, ["both_or_neither", "Both or neither"], ["unusable", "Unusable (person, text, poor quality)"]];
+  element("options").replaceChildren(...choices.map(([value, label], index) => {
+    const button = document.createElement("button");
+    button.textContent = `${index + 1}: ${label}`;
+    button.addEventListener("click", () => rate(value));
+    return button;
+  }));
+}
+
+document.addEventListener("keydown", (event) => element("options").children[Number(event.key) - 1]?.click());
+element("back").addEventListener("click", () => { current = Math.max(current - 1, 0); show(); });
+element("download").addEventListener("click", () => {
+  const rows = Object.entries(ratings).map((row) => row.join(","));
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([["item_id,choice", ...rows].join("\n") + "\n"]));
+  link.download = "ratings.csv";
+  link.click();
+});
+show();
+</script>
+</body>
+</html>

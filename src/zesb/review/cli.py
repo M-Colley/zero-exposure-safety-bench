@@ -1,0 +1,381 @@
+"""Command line interface of the masked review study."""
+
+from __future__ import annotations
+
+import csv
+import json
+import sys
+from collections import Counter
+from collections.abc import Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Any
+
+import numpy as np
+import typer
+
+from zesb.review.advice import Advice, benchmark, build_advice
+from zesb.review.items import LabelSet, prepare_food, read_items, write_jsonl
+from zesb.schemas import SafeError
+
+if TYPE_CHECKING:
+    from zesb.review.engine import Engine
+    from zesb.review.store import IdentityStore
+
+app = typer.Typer(help="Masked review with AI advice.", no_args_is_help=True)
+
+LabelsOption = Annotated[Path, typer.Option("--labels", help="Label set (YAML).")]
+DataOption = Annotated[Path, typer.Option("--data", help="Folder with items.jsonl and media.")]
+ConfigOption = Annotated[Path, typer.Option("--config", help="Study configuration (YAML).")]
+InstanceOption = Annotated[Path, typer.Option("--instance", help="Folder with the databases.")]
+FOOD_LABELS = Path("configs/labels_food.yaml")
+
+
+def _json(path: Path, content: Any) -> None:
+    path.write_text(json.dumps(content, indent=1) + "\n", encoding="utf-8")
+
+
+def _read_advice(data: Path) -> list[Advice]:
+    lines = (data / "advice.jsonl").read_text(encoding="utf-8").splitlines()
+    return [Advice.model_validate_json(line) for line in lines]
+
+
+@app.command()
+def prepare(
+    food101: Annotated[Path, typer.Option("--food101", help="Extracted Food-101 folder.")],
+    out: Annotated[Path, typer.Option("--out", help="Data folder to create.")],
+    uecfood256: Annotated[
+        Path | None, typer.Option("--uecfood256", help="Extracted UECFood-256 folder.")
+    ] = None,
+    labels: LabelsOption = FOOD_LABELS,
+    train_per_label: Annotated[int, typer.Option("--train-per-label", min=1)] = 750,
+) -> None:
+    """Standardise the two food datasets and split them into training, calibration and pool."""
+    items = prepare_food(food101, uecfood256, LabelSet.load(labels), out, train_per_label)
+    for (source, split), count in sorted(Counter((i.source, i.split) for i in items).items()):
+        typer.echo(f"{source:12s} {split:12s} {count}")
+
+
+@app.command()
+def advise(
+    data: DataOption,
+    model: Annotated[str, typer.Option("--model", help="convnext, clip, siglip2, or a path.")],
+    labels: LabelsOption = FOOD_LABELS,
+    head: Annotated[
+        bool, typer.Option("--head/--zero-shot", help="Train a head, or use label names only.")
+    ] = True,
+    coverage: Annotated[float, typer.Option("--coverage", min=0.5, max=0.99)] = 0.90,
+    study_accuracy: Annotated[
+        float | None,
+        typer.Option(
+            "--study-accuracy",
+            help="Use this model as the study's AI, with sets calibrated for this AI accuracy.",
+        ),
+    ] = None,
+) -> None:
+    """Benchmark one offline model and optionally store its advice for the study."""
+    from zesb.review.models import Embedder, embed_items, train_head
+
+    label_set, items = LabelSet.load(labels), read_items(data / "items.jsonl")
+    embedder = Embedder(model)
+    slug = embedder.checkpoint.replace("/", "_")
+    features = embed_items(
+        embedder, items, data / "media", cache=data / "embeddings" / f"{slug}.npz"
+    )
+    name = f"{embedder.checkpoint} ({'trained head' if head else 'zero-shot'})"
+    if head:
+        train = np.array([item.split == "train" for item in items])
+        classifier = train_head(
+            features[train], [i.label for i in items if i.split == "train"], label_set
+        )
+        probabilities = classifier.predict_proba(features)
+    else:
+        probabilities = embedder.zero_shot(features, label_set)
+    advice = build_advice(items, probabilities, label_set, coverage)
+    reports = [report.model_dump() for report in benchmark(name, advice)]
+    path = data / "benchmark.json"
+    known = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    _json(path, [r for r in known if r["model"] != name] + reports)
+    for report in reports:
+        typer.echo(
+            f"{report['source']:12s} dish {report['label_accuracy']['value']:.3f}  decision "
+            f"{report['decision_accuracy']['value']:.3f}  ECE {report['calibration_error']:.3f}  "
+            f"coverage {report['coverage']['value']:.3f}  set size {report['mean_set_size']:.2f}"
+        )
+    if study_accuracy is not None:
+        advice = build_advice(items, probabilities, label_set, coverage, study_accuracy)
+        write_jsonl(data / "advice.jsonl", advice)
+
+
+@app.command()
+def segment(data: DataOption) -> None:
+    """Segment all photos outside the training split with SAM 2 for the silhouette style."""
+    import cv2
+
+    from zesb.review.masking import Segmenter
+    from zesb.review.models import read_rgb
+
+    segmenter, folder = Segmenter(), data / "segments"
+    folder.mkdir(exist_ok=True)
+    for item in read_items(data / "items.jsonl"):
+        path = folder / f"{item.item_id}.png"
+        if item.split != "train" and not path.exists():
+            encoded = cv2.imencode(".png", segmenter(read_rgb(data / "media" / item.file)))[1]
+            path.write_bytes(encoded.tobytes())
+
+
+@app.command()
+def calibrate(
+    data: DataOption,
+    model: Annotated[str, typer.Option("--model", help="Classifier that measures detail.")],
+    labels: LabelsOption = FOOD_LABELS,
+    per_label: Annotated[int, typer.Option("--per-label", min=5)] = 30,
+) -> None:
+    """Measure the detail each mask setting removes and write the common strength scale."""
+    from zesb.review.models import Embedder, calibrate_masks, embed_items, train_head
+
+    label_set, items = LabelSet.load(labels), read_items(data / "items.jsonl")
+    embedder = Embedder(model)
+    slug = embedder.checkpoint.replace("/", "_")
+    features = embed_items(
+        embedder, items, data / "media", cache=data / "embeddings" / f"{slug}.npz"
+    )
+    train = np.array([item.split == "train" for item in items])
+    head = train_head(features[train], [i.label for i in items if i.split == "train"], label_set)
+    sample = [
+        item
+        for label in label_set.ids
+        for item in [i for i in items if i.split == "calibration" and i.label == label][:per_label]
+    ]
+    segments = data / "segments"
+    scale, record = calibrate_masks(
+        embedder,
+        head,
+        sample,
+        data / "media",
+        label_set,
+        segments_dir=segments if segments.exists() else None,
+    )
+    scale.save(data / "mask_scale.json")
+    _json(data / "mask_calibration.json", record)
+    typer.echo(f"Unmasked accuracy {record['unmasked_accuracy']:.3f} on {record['items']} photos")
+
+
+@app.command()
+def audit(
+    data: DataOption,
+    out: Annotated[Path, typer.Option("--out", help="Folder for the rating page.")],
+    labels: LabelsOption = FOOD_LABELS,
+    per_cell: Annotated[int, typer.Option("--per-cell", min=1)] = 200,
+) -> None:
+    """Create the page on which two people check the photos with wrong AI decisions."""
+    from zesb.review.sheets import write_audit
+
+    count = write_audit(
+        read_items(data / "items.jsonl"),
+        _read_advice(data),
+        LabelSet.load(labels),
+        data / "media",
+        out,
+        per_cell,
+    )
+    typer.echo(f"{count} photos to rate in {out / 'index.html'}")
+
+
+@app.command("apply-audit")
+def apply_audit_command(
+    data: DataOption,
+    ratings: Annotated[list[Path], typer.Argument(help="Rating files of at least two people.")],
+) -> None:
+    """Remove wrong advice that was not confirmed by all raters."""
+    from zesb.review.sheets import apply_audit
+
+    advice = _read_advice(data)
+    kept, kappa = apply_audit(advice, ratings)
+    (data / "advice.jsonl").rename(data / "advice_unaudited.jsonl")
+    write_jsonl(data / "advice.jsonl", kept)
+    wrong = [sum(not a.decision_correct for a in group) for group in (advice, kept)]
+    typer.echo(f"Confirmed {wrong[1]} of {wrong[0]} AI errors, kappa {kappa:.2f}")
+
+
+@app.command()
+def check(config: ConfigOption) -> None:
+    """Report whether enough items exist and how often the plausible sets hold the truth."""
+    from zesb.review.config import StudyConfig
+    from zesb.review.sampling import ItemPool, supply
+
+    study = StudyConfig.load(config)
+    advice = _read_advice(study.data)
+    typer.echo("source       target  advice   items  per person  views per item")
+    for row in supply(study, ItemPool(advice)):
+        cell = row.cell
+        typer.echo(
+            f"{cell.source:12s} {'yes' if cell.target else 'no':6s}  "
+            f"{'right' if cell.correct else 'wrong':6s} {row.available:7d} {row.per_person:11d} "
+            f"{row.views_per_item:15.1f}"
+        )
+    for plan in dict.fromkeys([study.session_1.block, *study.session_2.phases]):
+        rows = [a for a in advice if a.source == plan.source]
+        right = np.mean([a.label in a.plausible for a in rows if a.label_correct])
+        wrong = np.mean([a.label in a.plausible for a in rows if not a.decision_correct])
+        share = plan.ai_accuracy * right + (1 - plan.ai_accuracy) * wrong
+        typer.echo(
+            f"Plausible sets hold the truth in {share:.1%} of trials at {plan.ai_accuracy:.0%} "
+            f"AI accuracy ({plan.source})"
+        )
+
+
+@app.command()
+def probes(
+    data: DataOption,
+    out: Annotated[Path, typer.Option("--out", help="HTML file to write.")],
+    labels: LabelsOption = FOOD_LABELS,
+    examples: Annotated[int, typer.Option("--examples", min=1)] = 4,
+) -> None:
+    """Write masked example photos for the interviews as one HTML file."""
+    from zesb.review.masking import MaskScale
+    from zesb.review.sheets import write_probes
+
+    label_set = LabelSet.load(labels)
+    correct = {a.item_id for a in _read_advice(data) if a.label_correct and a.confidence > 0.95}
+    items = [i for i in read_items(data / "items.jsonl") if i.item_id in correct]
+    chosen = [next(i for i in items if i.label == label) for label in label_set.ids[::7][:examples]]
+    write_probes(chosen, label_set, MaskScale.load(data / "mask_scale.json"), data / "media", out)
+
+
+@app.command()
+def demo(
+    out: Annotated[Path, typer.Option("--out", help="Folder to create.")],
+    per_label: Annotated[int, typer.Option("--per-label", min=40)] = 260,
+) -> None:
+    """Create a synthetic demonstration study that needs no dataset or model."""
+    from zesb.review.demo import create_demo
+
+    typer.echo(create_demo(out, per_label))
+
+
+def _open(config: Path, instance: Path, pilot: bool = False) -> tuple[Engine, IdentityStore]:
+    from zesb.review.engine import open_engine
+    from zesb.review.store import IdentityStore
+
+    return open_engine(config, instance, pilot), IdentityStore(instance / "identity.sqlite")
+
+
+@app.command()
+def serve(
+    config: ConfigOption,
+    instance: InstanceOption,
+    host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port")] = 8080,
+    pilot: Annotated[bool, typer.Option("--pilot", help="Mark new participants as pilot.")] = False,
+    print_codes: Annotated[
+        bool, typer.Option("--print-codes", help="Print login codes; for local tests only.")
+    ] = False,
+) -> None:
+    """Run the study website. Put a reverse proxy with HTTPS in front of it."""
+    import uvicorn
+
+    from zesb.review.server import create_app, smtp_mailer
+
+    engine, identity = _open(config, instance, pilot)
+
+    def print_code(email: str, code: str) -> None:
+        typer.echo(f"Login code for {email}: {code}")
+
+    mailer = print_code if print_codes else smtp_mailer()
+    web = create_app(engine, identity, mailer, secure_cookie=not print_codes)
+    uvicorn.run(web, host=host, port=port, access_log=False, server_header=False)
+
+
+@app.command()
+def status(config: ConfigOption, instance: InstanceOption) -> None:
+    """Show how many people are at which step."""
+    engine, _ = _open(config, instance)
+    codes = [row["code"] for row in engine.store.all("SELECT code FROM participants")]
+    steps = Counter(step.name if (step := engine.current(code)) else "complete" for code in codes)
+    order = [step.name for step in engine.schedule] + ["complete"]
+    for name in sorted(steps, key=order.index):
+        typer.echo(f"{steps[name]:4d}  {name}")
+
+
+@app.command()
+def freeze(config: ConfigOption, instance: InstanceOption) -> None:
+    """Close session 1, choose the group and personal setups, and open session 2."""
+    engine, _ = _open(config, instance)
+    chosen = engine.freeze()
+    within = sum(s.within_tolerance for name, s in chosen.items() if name != "group")
+    group = chosen["group"]
+    typer.echo(f"Group setup: {group.chosen.setup.model_dump_json()}")
+    typer.echo(
+        f"Predicted exposure {group.chosen.exposure:.2f}, accuracy {group.chosen.accuracy:.2f}, "
+        f"required accuracy {group.required_accuracy:.2f}"
+    )
+    typer.echo(f"Personal setups within the tolerance: {within} of {len(chosen) - 1}")
+
+
+@app.command()
+def export(
+    config: ConfigOption,
+    instance: InstanceOption,
+    out: Annotated[Path, typer.Option("--out", help="Folder for the tables.")],
+) -> None:
+    """Write pseudonymous CSV tables for the analysis."""
+    from zesb.review.export import export_study
+
+    engine, _ = _open(config, instance)
+    for name, rows in export_study(engine, out).items():
+        typer.echo(f"{rows:7d}  {name}.csv")
+
+
+@app.command()
+def payments(config: ConfigOption, instance: InstanceOption) -> None:
+    """Print the payment list with e-mail addresses. Personal data: handle accordingly."""
+    from zesb.review.export import payment_rows
+
+    engine, identity = _open(config, instance)
+    writer = csv.DictWriter(sys.stdout, fieldnames=["email", "sessions", "due"])
+    writer.writeheader()
+    writer.writerows(payment_rows(engine, identity))
+
+
+@app.command()
+def withdraw(
+    config: ConfigOption, instance: InstanceOption, email: Annotated[str, typer.Argument()]
+) -> None:
+    """Delete the study data of a person who withdraws."""
+    engine, identity = _open(config, instance)
+    engine.store.delete(identity.withdraw(email.strip().lower()))
+
+
+@app.command()
+def simulate(
+    config: ConfigOption,
+    instance: InstanceOption,
+    participants: Annotated[int, typer.Option("--participants", min=2)] = 4,
+    seed: Annotated[int, typer.Option("--seed")] = 0,
+) -> None:
+    """Run the whole study with simulated reviewers through the web interface."""
+    if (instance / "study.sqlite").exists():
+        raise SafeError("Use a new instance folder for simulated data")
+    engine, identity = _open(config, instance, pilot=True)
+    finals = simulate_study(engine, identity, participants, seed)
+    typer.echo(f"Session 1: {finals[0]}  Session 2: {finals[1]}")
+
+
+def simulate_study(
+    engine: Engine, identity: IdentityStore, participants: int, seed: int
+) -> Sequence[Counter[str]]:
+    """Both sessions for a group of simulated people; returns their final screens."""
+    from starlette.testclient import TestClient
+
+    from zesb.review.server import create_app
+    from zesb.review.simulate import SimulatedParticipant
+
+    web = create_app(engine, identity, mailer=lambda *_: None, secure_cookie=False)
+    domain = engine.config.email_domains[0]
+    people = [
+        SimulatedParticipant(TestClient(web), engine, identity, f"sim{i}@{domain}", seed + i)
+        for i in range(participants)
+    ]
+    first = Counter(person.run() for person in people)
+    engine.freeze()
+    return first, Counter(person.run() for person in people)

@@ -38,6 +38,18 @@ app = typer.Typer(
 )
 
 
+def _add_review_commands() -> None:
+    """Add the study commands when their optional dependencies are installed."""
+    try:
+        from zesb.review.cli import app as review_app
+    except ModuleNotFoundError:
+        return
+    app.add_typer(review_app, name="review")
+
+
+_add_review_commands()
+
+
 def load_benchmark_config(config_path: Path) -> BenchmarkConfig:
     """Load and validate a YAML benchmark configuration file."""
     try:

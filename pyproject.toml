@@ -30,6 +30,30 @@ dependencies = [
 
 [project.optional-dependencies]
 inspect = ["inspect-ai>=0.3.200"]
+# Study server and optimiser with the CPU build of PyTorch.
+review = [
+    "botorch>=0.18",
+    "fastapi>=0.120",
+    "httpx>=0.28.1",
+    "mapie>=1.2",
+    "markdown-it-py>=4.0",
+    "scikit-image>=0.26",
+    "torch>=2.9",
+    "uvicorn>=0.38",
+]
+# Everything in "review" plus the image models, with the default (GPU) build of PyTorch.
+models = [
+    "botorch>=0.18",
+    "fastapi>=0.120",
+    "httpx>=0.28.1",
+    "mapie>=1.2",
+    "markdown-it-py>=4.0",
+    "scikit-image>=0.26",
+    "torch>=2.9",
+    "torchvision>=0.24",
+    "transformers>=5.0",
+    "uvicorn>=0.38",
+]
 linux-vpdq = ["vpdq>=0.2.5 ; sys_platform == 'linux'"]
 
 [project.scripts]
@@ -42,7 +66,19 @@ dev = [
     "ruff>=0.15",
     "mypy>=2.0",
     "types-PyYAML>=6.0.12",
+    "playwright>=1.55",
 ]
+
+[tool.uv]
+conflicts = [[{ extra = "review" }, { extra = "models" }]]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", extra = "review", marker = "sys_platform != 'darwin'" }]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/zesb"]
@@ -54,6 +90,9 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/test_review_*.py" = ["E402"]  # optional dependencies are checked before the imports
 
 [tool.mypy]
 python_version = "3.13"
@@ -68,8 +107,14 @@ module = [
     "cv2",
     "cv2.*",
     "scenedetect",
-    "scipy.stats",
-    "sklearn.metrics",
+    "scipy.*",
+    "sklearn.*",
+    "skimage.*",
+    "pandas",
+    "mapie.*",
+    "gpytorch.*",
+    "transformers.*",
+    "autogluon.*",
 ]
 ignore_missing_imports = true
 
@@ -78,3 +123,5 @@ testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = ["browser: needs a Chromium browser"]
+filterwarnings = ["ignore:A not p.d.:Warning"]

@@ -1,0 +1,179 @@
+"""Study configuration. Everything that defines a study is declared here and validated on load."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, Field, model_validator
+
+from zesb.review.items import STRICT
+from zesb.review.masking import MaskStyle
+from zesb.schemas import SafeError
+
+Unit = Field(ge=0.0, le=1.0)
+
+
+class Setup(BaseModel):
+    """One configuration of the review interface."""
+
+    model_config = STRICT
+
+    style: MaskStyle
+    strength: float = Field(default=0.0, ge=0.0, le=1.0)
+    show_uncertainty: bool = False
+    reveal_cost: int = Field(default=0, ge=0)
+
+
+class Points(BaseModel):
+    """Points per decision. A missed target costs more than a false alarm."""
+
+    model_config = STRICT
+
+    correct: int = Field(default=10, gt=0)
+    miss: int = Field(default=-20, lt=0)
+    false_alarm: int = Field(default=-10, lt=0)
+
+    @model_validator(mode="after")
+    def _check(self) -> Points:
+        if self.miss >= self.false_alarm:
+            raise ValueError("a miss must cost more than a false alarm")
+        return self
+
+
+class BlockPlan(BaseModel):
+    """Trials of one block. Item sampling fixes the accuracy of the AI decisions exactly."""
+
+    model_config = STRICT
+
+    trials: int = Field(gt=0)
+    ai_accuracy: float = Unit
+    source: str
+
+    @model_validator(mode="after")
+    def _check(self) -> BlockPlan:
+        errors = self.trials * (1.0 - self.ai_accuracy)
+        if abs(errors - round(errors)) > 1e-9:
+            raise ValueError("trials x (1 - ai_accuracy) must be a whole number of AI errors")
+        return self
+
+    @property
+    def errors(self) -> int:
+        """Number of trials with a wrong AI decision."""
+        return round(self.trials * (1.0 - self.ai_accuracy))
+
+
+class DesignSpace(BaseModel):
+    """Setups the optimiser may propose. All combinations are enumerated."""
+
+    model_config = STRICT
+
+    styles: list[MaskStyle] = Field(min_length=1)
+    strengths: list[float] = Field(min_length=2)
+    show_uncertainty: list[bool] = Field(min_length=1)
+    reveal_costs: list[int] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _check(self) -> DesignSpace:
+        if MaskStyle.NONE in self.styles:
+            raise ValueError("the unmasked view is measured in the baseline block")
+        return self
+
+    def setups(self) -> list[Setup]:
+        """Every setup in the space."""
+        return [
+            Setup(style=style, strength=strength, show_uncertainty=shown, reveal_cost=cost)
+            for style in self.styles
+            for strength in self.strengths
+            for shown in self.show_uncertainty
+            for cost in self.reveal_costs
+        ]
+
+
+class OptimisationSession(BaseModel):
+    """Session 1: unmasked baseline, then one setup per block chosen for each participant."""
+
+    model_config = STRICT
+
+    space: DesignSpace
+    block: BlockPlan
+    blocks: int = Field(default=15, gt=0)
+    initial: int = Field(default=8, gt=0)
+
+    @model_validator(mode="after")
+    def _check(self) -> OptimisationSession:
+        if self.initial > self.blocks:
+            raise ValueError("initial designs must not exceed the number of blocks")
+        return self
+
+
+class TestSession(BaseModel):
+    """Session 2: fixed setups in counterbalanced blocks, repeated in every phase."""
+
+    __test__ = False
+    model_config = STRICT
+
+    phases: list[BlockPlan] = Field(min_length=1)
+    standard: Setup
+    earliest_day: int = Field(default=6, ge=0)
+    latest_day: int = Field(default=12, ge=0)
+
+
+class Payment(BaseModel):
+    """Payments per person in pounds, checked against the budget at the highest bonus."""
+
+    model_config = STRICT
+
+    session_1: float = Field(ge=0.0)
+    session_2: float = Field(ge=0.0)
+    completion: float = Field(default=0.0, ge=0.0)
+    max_bonus: float = Field(default=0.0, ge=0.0)
+    participants: int = Field(gt=0)
+    pilots: int = Field(default=0, ge=0)
+    budget: float = Field(gt=0.0)
+
+    @property
+    def highest(self) -> float:
+        """Payment for both sessions with the full bonus."""
+        return self.session_1 + self.session_2 + self.completion + self.max_bonus
+
+    @model_validator(mode="after")
+    def _check(self) -> Payment:
+        total = self.highest * (self.participants + self.pilots)
+        if total > self.budget + 1e-9:
+            raise ValueError(f"highest total payment {total:.2f} exceeds {self.budget:.2f}")
+        return self
+
+
+class StudyConfig(BaseModel):
+    """A complete study."""
+
+    model_config = STRICT
+
+    name: str
+    version: str
+    seed: int
+    labels: Path
+    data: Path
+    texts: Path
+    email_domains: list[str] = Field(min_length=1)
+    blocked_domains: list[str] = Field(default_factory=list)
+    points: Points = Points()
+    practice: BlockPlan
+    session_1: OptimisationSession
+    session_2: TestSession
+    accuracy_tolerance: float = Unit
+    payment: Payment
+    feedback: Literal["none", "block"] = "none"
+
+    @classmethod
+    def load(cls, path: Path) -> StudyConfig:
+        """Read a study from YAML. Relative paths start at the folder of the file."""
+        try:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            for key in ("labels", "data", "texts"):
+                raw[key] = path.parent / raw[key]
+            return cls.model_validate(raw)
+        except (ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
+            raise SafeError(f"Invalid study configuration: {exc}") from None

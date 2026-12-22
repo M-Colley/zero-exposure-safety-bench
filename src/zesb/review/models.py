@@ -1,0 +1,246 @@
+"""Offline image models that turn photos into label probabilities.
+
+Embeddings are computed once per checkpoint and cached. Zero-shot classification, the trained
+classification head and the visible-detail proxy all reuse the cached embeddings.
+"""
+
+from __future__ import annotations
+
+import string
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from numpy.typing import NDArray
+
+from zesb.review.items import Item, LabelSet
+from zesb.review.masking import (
+    MASKED_STYLES,
+    RAW_RANGE,
+    MaskScale,
+    MaskStyle,
+    apply_raw,
+    fit_scale,
+)
+from zesb.schemas import SafeError
+
+Array = NDArray[np.float32]
+ImageArray = NDArray[np.uint8]
+Transform = Callable[[ImageArray, Item], ImageArray]
+
+CHECKPOINTS = {
+    "convnext": "facebook/convnext-tiny-224",
+    "clip": "openai/clip-vit-base-patch32",
+    "siglip2": "google/siglip2-base-patch16-224",
+    "qwen3-vl": "Qwen/Qwen3-VL-2B-Instruct",
+}
+
+
+def read_rgb(path: Path) -> ImageArray:
+    """Read an image as RGB. Errors do not name the file."""
+    raw = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if raw is None:
+        raise SafeError("An image could not be decoded")
+    return np.asarray(cv2.cvtColor(raw, cv2.COLOR_BGR2RGB), dtype=np.uint8)
+
+
+def _torch() -> Any:
+    try:
+        import torch
+    except ImportError:
+        raise SafeError("Install the extra 'models' to run image models") from None
+    return torch
+
+
+def _pooled(output: Any) -> Any:
+    return getattr(output, "pooler_output", output)
+
+
+class Embedder:
+    """Frozen image encoder from the Hugging Face hub or from a local folder."""
+
+    def __init__(self, checkpoint: str) -> None:
+        from transformers import AutoImageProcessor, AutoModel
+
+        self.torch = _torch()
+        self.checkpoint = CHECKPOINTS.get(checkpoint, checkpoint)
+        self.device = "cuda" if self.torch.cuda.is_available() else "cpu"
+        self.model = AutoModel.from_pretrained(self.checkpoint).eval().to(self.device)
+        self.processor = AutoImageProcessor.from_pretrained(self.checkpoint)
+
+    def images(self, batch: Sequence[ImageArray]) -> Array:
+        """Unit-length embeddings of RGB images."""
+        with self.torch.inference_mode():
+            inputs = self.processor(images=list(batch), return_tensors="pt").to(self.device)
+            if hasattr(self.model, "get_image_features"):
+                features = _pooled(self.model.get_image_features(**inputs))
+            else:
+                features = _pooled(self.model(**inputs)).flatten(1)
+            return self._unit(features)
+
+    def zero_shot(self, features: Array, labels: LabelSet) -> Array:
+        """Label probabilities from the similarity between images and label names."""
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(self.checkpoint)
+        prompts = [labels.prompt.format(label.name.lower()) for label in labels.labels]
+        with self.torch.inference_mode():
+            # SigLIP was trained with padding to 64 tokens; CLIP ignores the padding.
+            tokens = tokenizer(prompts, padding="max_length", max_length=64, truncation=True)
+            tokens = tokenizer.pad(tokens, return_tensors="pt").to(self.device)
+            text = self._unit(_pooled(self.model.get_text_features(**tokens)))
+            scale = float(self.model.logit_scale.exp())
+        return softmax(scale * features @ text.T)
+
+    def _unit(self, features: Any) -> Array:
+        return np.asarray(
+            self.torch.nn.functional.normalize(features.float(), dim=-1).cpu(), dtype=np.float32
+        )
+
+
+def softmax(logits: NDArray[Any]) -> Array:
+    """Row-wise softmax."""
+    shifted = np.exp(logits - logits.max(axis=1, keepdims=True))
+    return np.asarray(shifted / shifted.sum(axis=1, keepdims=True), dtype=np.float32)
+
+
+def embed_items(
+    embedder: Embedder,
+    items: Sequence[Item],
+    media_dir: Path,
+    cache: Path | None = None,
+    transform: Transform | None = None,
+    batch_size: int = 32,
+) -> Array:
+    """Embed items in order. With ``cache`` the result is stored and reused for equal items."""
+    keys = np.array([item.item_id for item in items])
+    if cache is not None and cache.exists():
+        with np.load(cache) as stored:
+            if np.array_equal(stored["item_ids"], keys):
+                return np.asarray(stored["features"], dtype=np.float32)
+    chunks = []
+    for start in range(0, len(items), batch_size):
+        batch = items[start : start + batch_size]
+        images = [read_rgb(media_dir / item.file) for item in batch]
+        if transform is not None:
+            images = [transform(image, item) for image, item in zip(images, batch, strict=True)]
+        chunks.append(embedder.images(images))
+    features = np.concatenate(chunks)
+    if cache is not None:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(cache, item_ids=keys, features=features)
+    return features
+
+
+def train_head(features: Array, item_labels: Sequence[str], labels: LabelSet) -> Any:
+    """Logistic regression on frozen embeddings; columns follow the label set."""
+    from sklearn.linear_model import LogisticRegression
+
+    index = {label_id: i for i, label_id in enumerate(labels.ids)}
+    head = LogisticRegression(C=100.0, max_iter=2000)
+    return head.fit(features, np.array([index[label] for label in item_labels]))
+
+
+def calibrate_masks(
+    embedder: Embedder,
+    head: Any,
+    items: Sequence[Item],
+    media_dir: Path,
+    labels: LabelSet,
+    segments_dir: Path | None = None,
+    grid: int = 9,
+) -> tuple[MaskScale, dict[str, Any]]:
+    """Measure how much detail each mask setting removes and build the common strength scale.
+
+    ``head`` is a classifier trained on unmasked photos. Items must come from photos that
+    neither the head nor the study uses, which is the split ``calibration``.
+    """
+    index = {label_id: i for i, label_id in enumerate(labels.ids)}
+    truth = np.array([index[item.label] for item in items])
+
+    def accuracy(style: MaskStyle, raw: float) -> float:
+        def mask(image: ImageArray, item: Item) -> ImageArray:
+            segments = None
+            if style is MaskStyle.SILHOUETTE and segments_dir is not None:
+                segments = read_segments(segments_dir / f"{item.item_id}.png")
+            return apply_raw(image, style, raw, segments)
+
+        features = embed_items(embedder, items, media_dir, transform=mask)
+        return float((head.predict(features) == truth).mean())
+
+    unmasked = accuracy(MaskStyle.NONE, 0.0)
+    raw_grid = {style: np.geomspace(*RAW_RANGE[style], grid) for style in MASKED_STYLES}
+    measured = {
+        style: np.array([accuracy(style, float(raw)) for raw in raws])
+        for style, raws in raw_grid.items()
+    }
+    scale = fit_scale(
+        proxy=embedder.checkpoint,
+        raw_grid=raw_grid,
+        accuracy=measured,
+        unmasked_accuracy=unmasked,
+        chance=1.0 / len(labels.labels),
+    )
+    record = {
+        "items": len(items),
+        "unmasked_accuracy": unmasked,
+        "raw": {style.value: raws.tolist() for style, raws in raw_grid.items()},
+        "accuracy": {style.value: values.tolist() for style, values in measured.items()},
+    }
+    return scale, record
+
+
+def read_segments(path: Path) -> NDArray[np.uint8]:
+    """Read a stored label map."""
+    raw = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+    if raw is None:
+        raise SafeError("A segment map could not be decoded")
+    return np.asarray(raw, dtype=np.uint8)
+
+
+class VisionLanguageChooser:
+    """Vision-language model that answers a multiple-choice question about each photo.
+
+    Every label is assigned one letter. The probabilities are the softmax over the
+    next-token logits of these letters, so one forward pass scores all labels.
+    """
+
+    def __init__(self, checkpoint: str, labels: LabelSet) -> None:
+        from transformers import AutoModelForImageTextToText, AutoProcessor
+
+        self.torch = _torch()
+        self.device = "cuda" if self.torch.cuda.is_available() else "cpu"
+        name = CHECKPOINTS.get(checkpoint, checkpoint)
+        self.model = AutoModelForImageTextToText.from_pretrained(name, dtype="auto").eval()
+        self.model.to(self.device)
+        self.processor = AutoProcessor.from_pretrained(name)
+        letters = string.ascii_uppercase + string.ascii_lowercase
+        if len(labels.labels) > len(letters):
+            raise SafeError(f"At most {len(letters)} labels fit into one multiple-choice question")
+        options = "\n".join(
+            f"{letter}. {label.name}" for letter, label in zip(letters, labels.labels, strict=False)
+        )
+        self.question = f"Which option does the photo show?\n{options}\nAnswer with one letter."
+        encode = self.processor.tokenizer.encode
+        self.letter_ids = [encode(letter)[0] for letter in letters[: len(labels.labels)]]
+
+    def probabilities(self, image: ImageArray) -> Array:
+        """Label probabilities of one photo."""
+        from PIL import Image
+
+        content = [
+            {"type": "image", "image": Image.fromarray(image)},
+            {"type": "text", "text": self.question},
+        ]
+        inputs = self.processor.apply_chat_template(
+            [{"role": "user", "content": content}],
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=True,
+            return_tensors="pt",
+        ).to(self.device)
+        with self.torch.inference_mode():
+            logits = self.model(**inputs, logits_to_keep=1).logits[0, -1, self.letter_ids]
+        return np.asarray(softmax(np.asarray(logits.float().cpu())[None])[0])
