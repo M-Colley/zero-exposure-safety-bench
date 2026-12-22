@@ -132,12 +132,14 @@ class MaskScale(BaseModel):
     ``raw`` and ``detail`` are tabulated on a common grid of strengths per style. ``detail`` is
     the classifier accuracy that remains, rescaled so that 0 is chance and 1 is unmasked.
     ``reachable`` holds the lowest and highest strength that a style can produce. A line drawing,
-    for example, always lacks colour, so it has no weak version.
+    for example, always lacks colour, so it has no weak version. ``segments`` names the model
+    behind the silhouettes and is empty for the segmentation without a neural network.
     """
 
     model_config = STRICT
 
     proxy: str
+    segments: dict[str, str] = Field(default_factory=dict)
     strengths: list[float] = Field(min_length=2)
     raw: dict[MaskStyle, list[float]]
     detail: dict[MaskStyle, list[float]]
@@ -173,6 +175,27 @@ class MaskScale(BaseModel):
     def load(cls, path: Path) -> MaskScale:
         """Read a scale from JSON."""
         return cls.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+def segments_source(data: Path) -> dict[str, str]:
+    """Model and objects behind the stored segments; empty if there are none."""
+    path = data / "segments" / "source.json"
+    if not path.exists():
+        return {}
+    return {str(k): str(v) for k, v in json.loads(path.read_text(encoding="utf-8")).items()}
+
+
+def load_scale(data: Path, item_ids: Iterable[str]) -> MaskScale:
+    """Strength scale of a data folder, if it fits the silhouettes of all given photos."""
+    scale, source = MaskScale.load(data / "mask_scale.json"), segments_source(data)
+    if source != scale.segments:
+        raise SafeError(
+            "The strength scale was measured with other silhouettes. Run 'zesb review calibrate'"
+        )
+    missing = sum(not (data / "segments" / f"{item_id}.png").exists() for item_id in item_ids)
+    if source and missing:
+        raise SafeError(f"{missing} photos have no segments. Run 'zesb review segment' again")
+    return scale
 
 
 def fit_scale(
@@ -243,8 +266,12 @@ def rank_by_area(labels: NDArray[Any], limit: int = 254) -> Segments:
     return np.asarray(rank[inverse].reshape(labels.shape), dtype=np.uint8)
 
 
-SEGMENTERS = {"sam3": "facebook/sam3", "sam2": "facebook/sam2.1-hiera-large"}
-"""Short names of segmentation models. SAM 3 has its own license, SAM 2.1 uses Apache-2.0."""
+SEGMENTERS = {
+    "sam3": "facebook/sam3",
+    "sam3.1": "unsloth/sam3.1",
+    "sam2": "facebook/sam2.1-hiera-large",
+}
+"""Short names of segmentation models. SAM 3 and 3.1 use the SAM License, SAM 2.1 Apache-2.0."""
 
 
 def load_segmenter(model: str, objects: Sequence[str]) -> Callable[[ImageArray], Segments]:
@@ -257,7 +284,7 @@ def load_segmenter(model: str, objects: Sequence[str]) -> Callable[[ImageArray],
         if objects and kind.startswith("sam3"):
             return ObjectSegmenter(checkpoint, objects)
         if kind == "sam3":
-            raise SafeError("This checkpoint needs the list 'objects' in the label set")
+            raise SafeError("This model needs the list 'objects' in the label set")
         return GridSegmenter(checkpoint)
     except OSError as exc:
         if "gated repo" not in str(exc):
@@ -273,7 +300,7 @@ def label_map(masks: Iterable[NDArray[np.bool_]], shape: tuple[int, int]) -> Seg
     labels = np.zeros(shape, dtype=np.int64)
     for number, mask in enumerate(sorted(masks, key=lambda m: -int(m.sum())), start=1):
         labels[mask] = number
-    return rank_by_area(labels)
+    return np.asarray(cv2.medianBlur(rank_by_area(labels), 7), dtype=np.uint8)  # drops speckles
 
 
 class ObjectSegmenter:

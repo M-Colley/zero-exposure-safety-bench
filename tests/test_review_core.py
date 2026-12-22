@@ -21,7 +21,7 @@ from PIL import Image
 from tests.conftest import make_geometric_scene_rgb
 
 from zesb.review.advice import Advice, benchmark, build_advice, plausible_sets
-from zesb.review.cli import segment
+from zesb.review.cli import calibrate, segment
 from zesb.review.config import BlockPlan, DesignSpace, Payment, Setup
 from zesb.review.demo import demo_scale
 from zesb.review.feedback import LoopSettings, ReviewRates, run_loop
@@ -29,10 +29,12 @@ from zesb.review.items import Item, LabelSet, prepare_food, read_items, write_js
 from zesb.review.masking import (
     MASKED_STYLES,
     RAW_RANGE,
+    SEGMENTERS,
     MaskStyle,
     fallback_segments,
     fit_scale,
     label_map,
+    load_scale,
 )
 from zesb.review.models import VisionLanguageChooser, calibrate_masks, softmax
 from zesb.review.sampling import ItemPool, cell_counts, cell_of
@@ -182,12 +184,13 @@ def test_simulated_reviewer_can_lose_all_trust_in_the_ai() -> None:
 
 
 def test_small_objects_lie_on_top_of_large_ones() -> None:
-    small, large = np.zeros((4, 6), dtype=bool), np.ones((4, 6), dtype=bool)
-    small[1:3, 1:3], large[:, 5] = True, False
-    segments = label_map([small, large], (4, 6))
-    assert (segments[small] == 2).all() and (segments[large & ~small] == 1).all()
-    assert (segments[:, 5] == 0).all()
-    assert not label_map([], (4, 6)).any()
+    small, large = np.zeros((80, 120), dtype=bool), np.ones((80, 120), dtype=bool)
+    small[20:60, 20:60], large[:, 100:] = True, False
+    large[70, ::2] = False  # noise at the edge of a mask
+    segments = label_map([large, small], (80, 120))
+    assert segments[40, 40] == 2 and segments[40, 80] == 1 and segments[40, 110] == 0
+    assert (segments[70, :90] == 1).all()
+    assert not label_map([], (80, 120)).any()
 
 
 def test_segmentation_resumes_and_never_mixes_two_models(
@@ -207,15 +210,31 @@ def test_segmentation_resumes_and_never_mixes_two_models(
         assert objects == FOOD.objects
         return lambda rgb: calls.append(model) or fallback_segments(rgb)
 
-    monkeypatch.setattr("zesb.review.masking.load_segmenter", load)
-    segment(tmp_path, "sam3", labels, limit=1)
-    segment(tmp_path, "sam3", labels, limit=None, preview=tmp_path / "preview.jpg")
-    assert calls == ["sam3"] * 3
+    monkeypatch.setattr("zesb.review.models.load_segmenter", load)
+    segment(tmp_path, None, labels, limit=1)
+    segment(tmp_path, "sam2", labels, limit=None, preview=tmp_path / "preview.jpg")
+    assert calls == ["sam2"] * 3
     with Image.open(tmp_path / "preview.jpg") as preview:
         assert preview.size == (1024, 3 * 512)
     assert sorted(p.stem for p in (tmp_path / "segments").glob("*.png")) == ["1", "2", "3"]
     with pytest.raises(SafeError, match="another model"):
-        segment(tmp_path, "sam2", labels, limit=None)
+        segment(tmp_path, "sam3", labels, limit=None)
+
+    def measure(_: Any, train: list[Item], test: list[Item], *__: Any, segments_dir: Path) -> Any:
+        assert [i.item_id for i in (*train, *test)] == ["0", "1"]
+        assert all((segments_dir / f"{i.item_id}.png").exists() for i in (*train, *test))
+        return demo_scale(), {"unmasked_accuracy": 1.0}
+
+    demo_scale().save(tmp_path / "mask_scale.json")
+    with pytest.raises(SafeError, match="other silhouettes"):
+        load_scale(tmp_path, [])
+    monkeypatch.setattr("zesb.review.models.load_embedder", lambda name: None)
+    monkeypatch.setattr("zesb.review.models.calibrate_masks", measure)
+    calibrate(tmp_path, "siglip2", labels)  # also segments the training photos that it needs
+    assert calls == ["sam2"] * 3 + [SEGMENTERS["sam2"]]
+    assert load_scale(tmp_path, "0123").segments == {"model": SEGMENTERS["sam2"], "objects": ""}
+    with pytest.raises(SafeError, match="1 photos have no segments"):
+        load_scale(tmp_path, "01234")
 
 
 def test_question_changes_the_order_of_the_labels_but_not_of_the_result(tmp_path: Path) -> None:

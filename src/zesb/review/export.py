@@ -194,6 +194,7 @@ def people_scale(store: StudyStore, used: MaskScale) -> tuple[MaskScale, list[di
         raw_grid[style] = np.array([used.raw_value(style, s) for s in strengths])
         accuracy[style] = np.array([np.mean(cells[style, s]) for s in strengths])
     scale = fit_scale("people", raw_grid, accuracy, unmasked_accuracy=unmasked, chance=0.5)
+    scale = scale.model_copy(update={"segments": used.segments})
     rows = [
         {
             "style": style.value,

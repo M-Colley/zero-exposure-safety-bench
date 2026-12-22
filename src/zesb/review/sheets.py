@@ -144,8 +144,8 @@ def write_probes(
     sections = []
     for number, item in enumerate(items, start=1):
         rgb = read_rgb(data / "media" / item.file)
-        stored = data / "segments" / f"{item.item_id}.png"
-        segments = read_segments(stored) if stored.exists() else fallback_segments(rgb)
+        path = data / "segments" / f"{item.item_id}.png"
+        segments = read_segments(path) if scale.segments else fallback_segments(rgb)
         rows = "".join(row(style, rgb, segments) for style in MASKED_STYLES)
         sections.append(
             f"<section><h2>Example {number}</h2><table><tr><th></th><th>Weakest</th>"

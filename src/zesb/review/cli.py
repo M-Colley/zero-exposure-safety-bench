@@ -148,8 +148,9 @@ def advise(
 def segment(
     data: DataOption,
     model: Annotated[
-        str, typer.Option("--model", help="sam3, sam2, or a checkpoint of one of them.")
-    ] = "sam3",
+        str | None,
+        typer.Option("--model", help="sam2, sam3, sam3.1, or a checkpoint of one of them."),
+    ] = None,
     labels: LabelsOption = FOOD_LABELS,
     limit: Annotated[
         int | None, typer.Option("--limit", min=1, help="Stop after this number of photos.")
@@ -159,27 +160,20 @@ def segment(
         typer.Option("--preview", help="JPEG with ten photos next to their silhouettes."),
     ] = None,
 ) -> None:
-    """Segment all photos outside the training split for the silhouette style."""
-    import cv2
+    """Segment all photos outside the training split for the silhouette style.
 
-    from zesb.review.masking import SEGMENTERS, load_segmenter
-    from zesb.review.models import read_rgb, read_segments
+    The default is SAM 2.1 for everything in a photo and SAM 3.1 if the label set lists objects.
+    """
+    from zesb.review.models import read_rgb, read_segments, segment_items
     from zesb.review.sheets import write_preview
 
-    folder, objects = data / "segments", LabelSet.load(labels).objects
-    source, method = folder / "source.json", {"model": SEGMENTERS.get(model, model)}
-    method["objects"] = ", ".join(objects)
-    if source.exists() and json.loads(source.read_text(encoding="utf-8")) != method:
-        raise SafeError("The folder 'segments' holds masks of another model. Delete it first")
-    segmenter = load_segmenter(model, objects)
-    folder.mkdir(exist_ok=True)
-    _json(source, method)
     items = [item for item in read_items(data / "items.jsonl") if item.split != "train"]
-    photos = [(data / "media" / i.file, folder / f"{i.item_id}.png") for i in items]
-    for photo, path in [(p, s) for p, s in photos if not s.exists()][:limit]:
-        path.write_bytes(cv2.imencode(".png", segmenter(read_rgb(photo)))[1].tobytes())
+    objects = LabelSet.load(labels).objects
+    segment_items(data, items, model or ("sam3.1" if objects else "sam2"), objects, limit)
+    photos = [(data / "media" / i.file, data / "segments" / f"{i.item_id}.png") for i in items]
     done = [(photo, path) for photo, path in photos if path.exists()]
-    typer.echo(f"{len(done)} of {len(photos)} photos segmented")
+    empty = sum(not read_segments(path).any() for _, path in done)
+    typer.echo(f"{len(done)} of {len(photos)} photos segmented, {empty} without any area")
     if preview is not None:
         write_preview([(read_rgb(p), read_segments(s)) for p, s in done[:10]], preview)
 
@@ -193,7 +187,8 @@ def calibrate(
     test_per_label: Annotated[int, typer.Option("--test-per-label", min=5)] = 30,
 ) -> None:
     """Measure the detail each mask setting removes and write the common strength scale."""
-    from zesb.review.models import calibrate_masks, load_embedder
+    from zesb.review.masking import segments_source
+    from zesb.review.models import calibrate_masks, load_embedder, segment_items
 
     label_set, items = LabelSet.load(labels), read_items(data / "items.jsonl")
 
@@ -201,16 +196,19 @@ def calibrate(
         groups = ([i for i in items if (i.split, i.label) == (split, k)] for k in label_set.ids)
         return [item for group in groups for item in group[:count]]
 
-    segments = data / "segments"
+    train, test = sample("train", train_per_label), sample("calibration", test_per_label)
+    source = segments_source(data)
+    if source:
+        segment_items(data, [*train, *test], source["model"], label_set.objects)
     scale, record = calibrate_masks(
         load_embedder(model),
-        sample("train", train_per_label),
-        sample("calibration", test_per_label),
+        train,
+        test,
         data / "media",
         label_set,
-        segments_dir=segments if segments.exists() else None,
+        segments_dir=data / "segments" if source else None,
     )
-    scale.save(data / "mask_scale.json")
+    scale.model_copy(update={"segments": source}).save(data / "mask_scale.json")
     (data / "mask_scale_classifier.json").unlink(missing_ok=True)
     _json(data / "mask_calibration.json", record)
     typer.echo(f"Unmasked accuracy {record['unmasked_accuracy']:.3f}")
@@ -311,7 +309,7 @@ def probes(
     examples: Annotated[int, typer.Option("--examples", min=1)] = 4,
 ) -> None:
     """Write masked example photos for the interviews as one HTML file."""
-    from zesb.review.masking import MaskScale
+    from zesb.review.masking import load_scale
     from zesb.review.sheets import write_probes
 
     label_set = LabelSet.load(labels)
@@ -320,7 +318,7 @@ def probes(
     names = [label for label in label_set.ids if label in clearest]
     wanted = {clearest[label] for label in names[:: max(1, len(names) // examples)][:examples]}
     chosen = [item for item in read_items(data / "items.jsonl") if item.item_id in wanted]
-    write_probes(chosen, label_set, MaskScale.load(data / "mask_scale.json"), data, out)
+    write_probes(chosen, label_set, load_scale(data, wanted), data, out)
 
 
 @app.command()

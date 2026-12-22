@@ -6,6 +6,7 @@ classification head and the visible-detail proxy all reuse the cached embeddings
 
 from __future__ import annotations
 
+import json
 import string
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -21,11 +22,14 @@ from zesb.review.items import Item, LabelSet
 from zesb.review.masking import (
     MASKED_STYLES,
     RAW_RANGE,
+    SEGMENTERS,
     MaskScale,
     MaskStyle,
     apply_raw,
     fallback_segments,
     fit_scale,
+    load_segmenter,
+    segments_source,
 )
 from zesb.schemas import SafeError
 
@@ -257,6 +261,29 @@ def calibrate_masks(
         "accuracy": {style.value: values.tolist() for style, values in measured.items()},
     }
     return scale, record
+
+
+def segment_items(
+    data: Path, items: Sequence[Item], model: str, objects: Sequence[str], limit: int | None = None
+) -> None:
+    """Store the segments of all photos that have none yet."""
+    folder = data / "segments"
+    source = {"model": SEGMENTERS.get(model, model), "objects": ", ".join(objects)}
+    if segments_source(data) not in ({}, source):
+        raise SafeError(
+            "The folder 'segments' belongs to another model or list of objects. Delete it first"
+        )
+    missing = [i for i in items if not (folder / f"{i.item_id}.png").exists()][:limit]
+    if not missing:
+        return
+    segmenter = load_segmenter(model, objects)
+    folder.mkdir(exist_ok=True)
+    (folder / "source.json").write_text(json.dumps(source, indent=1) + "\n", encoding="utf-8")
+    for item in missing:
+        encoded = cv2.imencode(".png", segmenter(read_rgb(data / "media" / item.file)))[1]
+        part = folder / f"{item.item_id}.part"  # An interrupted run leaves no broken map
+        part.write_bytes(encoded.tobytes())
+        part.replace(folder / f"{item.item_id}.png")
 
 
 def read_segments(path: Path) -> NDArray[np.uint8]:

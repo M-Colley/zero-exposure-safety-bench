@@ -221,7 +221,7 @@ Open `http://127.0.0.1:8080`, enter any address that ends in `example.org`, and 
 
 | Part | Method | Library |
 | :--- | :--- | :--- |
-| Masking | Blur, pixelation, line drawing, flat-color silhouettes on one strength scale | OpenCV, SAM 3, scikit-image |
+| Masking | Blur, pixelation, line drawing, flat-color silhouettes on one strength scale | OpenCV, SAM 2.1, SAM 3.1, scikit-image |
 | Strength scale | Share of detail that a classifier can still use, trained anew on masked photos for every setting | scikit-learn isotonic regression |
 | Advice | Frozen image encoders with a trained head or label names, vision-language models | Transformers |
 | Uncertainty | Conformal prediction sets, calibrated for the share of AI errors that reviewers see | MAPIE |
@@ -240,7 +240,7 @@ uv run zesb review prepare --food101 food-101 --uecfood256 UECFOOD256 --out data
 uv run zesb review advise --data data --model siglip2 --method names       # benchmark only
 uv run zesb review advise --data data --model qwen3.8 --method question    # benchmark only
 uv run zesb review advise --data data --model resnet18 --study-accuracy 0.8  # advice in the study
-uv run zesb review segment --data data                                  # SAM 3; --model sam2 for SAM 2.1
+uv run zesb review segment --data data --preview silhouettes.jpg
 uv run zesb review calibrate --data data --model siglip2
 uv run zesb review audit --data data --out audit                        # two people rate audit/index.html
 uv run zesb review apply-audit --data data ratings_1.csv ratings_2.csv
@@ -251,23 +251,26 @@ uv run zesb review export --config study.yaml --instance main --out export
 uv run zesb review loop --data data --model qwen3-vl-embedding --export export --out loop.csv
 ```
 
-Each role uses the newest open model that loads without code from the model repository, unless an older one performed better. `--model` accepts every other checkpoint.
+Each role uses the newest open model that loads without code from the model repository, unless it performs no better than an older one. `--model` accepts every other checkpoint.
 
 | Role | Short name | Model | Published | License |
 | :--- | :--- | :--- | :--- | :--- |
-| Object masks | `sam3` | SAM 3 | November 2025 | SAM License, access on request |
-| | `sam2` | SAM 2.1 Large | September 2024 | Apache-2.0 |
+| Silhouettes of everything | `sam2` | SAM 2.1 Large | September 2024 | Apache-2.0 |
+| | `sam3` | SAM 3 | November 2025 | SAM License, access on request |
+| Silhouettes of named objects | `sam3.1` | SAM 3.1, converted by Unsloth | March 2026 | SAM License |
 | Label names, trained head, strength scale | `siglip2` | SigLIP 2 B/16 | February 2025 | Apache-2.0 |
 | Question about each photo | `qwen3.8` | Qwen3.8 27B (56 GB) | August 2026 | Apache-2.0 |
 | | `qwen3.5` | Qwen3.5 9B (19 GB) | February 2026 | Apache-2.0 |
 | Feedback loop | `qwen3-vl-embedding` | Qwen3-VL-Embedding 2B | January 2026 | Apache-2.0 |
 | Advice in the study | `resnet18` | ResNet-18 | 2015 | Apache-2.0 |
 
-Two older models stay because newer ones performed worse. From label names, TIPSv2 (`tipsv2`, April 2026) named 90.6% of 800 food photos correctly, SigLIP 2 96.9%, and CLIP 93.9%. On the image tasks of MMEB-v2, the published score of EmbeddingGemma 2 (September 2026) is [57.3](https://huggingface.co/google/embeddinggemma-2), and that of Qwen3-VL-Embedding 2B is [75.0](https://huggingface.co/tencent/WeMM-Embedding-2B).
+Three older models stay because newer ones performed no better. With one point per object, the published accuracy (mIoU on SA-37) of SAM 2.1 Large is 66.4%, and that of SAM 3 is 66.1% at half the speed ([Table 6](https://arxiv.org/abs/2511.16719)). From label names, TIPSv2 (`tipsv2`, April 2026) named 90.6% of 800 food photos correctly, SigLIP 2 96.9%, and CLIP 93.9%. On the image tasks of MMEB-v2, the published score of EmbeddingGemma 2 (September 2026) is [57.3](https://huggingface.co/google/embeddinggemma-2), and that of Qwen3-VL-Embedding 2B is [75.0](https://huggingface.co/tencent/WeMM-Embedding-2B).
 
 The model that gives the advice in a study must make enough errors. ResNet-18 meets this condition on photos of food. Current image encoders make too few errors.
 
-By default, both segmentation models segment everything in a photo. With the list `objects` in the label set, SAM 3 segments only the named objects, for example weapons. Its license excludes activities under ITAR and end uses that trade controls prohibit, for example military, nuclear, and espionage purposes. SAM 2.1 has no such terms.
+`zesb review segment` segments everything in a photo with SAM 2.1. If the label set has the list `objects`, it uses SAM 3.1 and segments only the named objects, for example people and vehicles. If the list names a target, the silhouettes show the decision of a second model. The SAM License excludes activities under ITAR and end uses that trade controls prohibit, for example military, nuclear, and espionage purposes. SAM 2.1 has no such terms.
+
+`zesb review calibrate` measures the strength scale with the same silhouettes and segments the training photos that it needs. The study does not start if the scale belongs to other silhouettes or if a photo has none.
 
 The audit is needed because photos with wrong AI decisions include photos with wrong dataset labels. Raters see both names in random order and do not learn which one the AI gave.
 
