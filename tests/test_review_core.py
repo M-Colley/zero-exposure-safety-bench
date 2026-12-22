@@ -211,6 +211,8 @@ def test_segmentation_resumes_and_never_mixes_two_models(
         return lambda rgb: calls.append(model) or fallback_segments(rgb)
 
     monkeypatch.setattr("zesb.review.models.load_segmenter", load)
+    (tmp_path / "segments").mkdir()
+    (tmp_path / "segments" / "1.png").write_bytes(b"map of unknown origin")
     segment(tmp_path, None, labels, limit=1)
     segment(tmp_path, "sam2", labels, limit=None, preview=tmp_path / "preview.jpg")
     assert calls == ["sam2"] * 3

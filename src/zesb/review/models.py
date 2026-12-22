@@ -266,14 +266,14 @@ def calibrate_masks(
 def segment_items(
     data: Path, items: Sequence[Item], model: str, objects: Sequence[str], limit: int | None = None
 ) -> None:
-    """Store the segments of all photos that have none yet."""
-    folder = data / "segments"
+    """Store the segments of all photos that have none yet. Maps of unknown origin are replaced."""
+    folder, known = data / "segments", segments_source(data)
     source = {"model": SEGMENTERS.get(model, model), "objects": ", ".join(objects)}
-    if segments_source(data) not in ({}, source):
+    if known not in ({}, source):
         raise SafeError(
             "The folder 'segments' belongs to another model or list of objects. Delete it first"
         )
-    missing = [i for i in items if not (folder / f"{i.item_id}.png").exists()][:limit]
+    missing = [i for i in items if not (known and (folder / f"{i.item_id}.png").exists())][:limit]
     if not missing:
         return
     segmenter = load_segmenter(model, objects)

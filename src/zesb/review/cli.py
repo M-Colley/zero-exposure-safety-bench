@@ -278,10 +278,12 @@ def apply_audit_command(
 def check(config: ConfigOption) -> None:
     """Report whether enough items exist and how often the plausible sets hold the truth."""
     from zesb.review.config import StudyConfig
+    from zesb.review.masking import load_scale
     from zesb.review.sampling import ItemPool, supply
 
     study = StudyConfig.load(config)
     advice = _read_advice(study.data / "advice.jsonl")
+    load_scale(study.data, [a.item_id for a in advice])
     typer.echo("source       target  advice   items  per person  views per item")
     for row in supply(study, ItemPool(advice)):
         cell = row.cell
