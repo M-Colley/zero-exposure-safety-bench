@@ -214,5 +214,9 @@ def create_app(
     def original(token: str, code: Consenting) -> Response:
         return Response(engine.photo(code, token, original=True), media_type="image/jpeg")
 
+    @app.get("/api/example/{option}/{number}")
+    def example(option: int, number: int, _: Consenting) -> Response:
+        return Response(engine.example(option, number), media_type="image/jpeg")
+
     app.mount("/static", StaticFiles(directory=str(static)), name="static")
     return app

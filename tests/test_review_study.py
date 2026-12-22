@@ -460,6 +460,27 @@ def test_optimisation_log_and_payments(completed: tuple[Site, Path]) -> None:
     assert all(plan.session_1 + plan.session_2 < r["due"] <= plan.highest for r in rows)
 
 
+def test_people_can_choose_their_personal_setup(demo_config: Path, tmp_path: Path) -> None:
+    path = demo_config.with_name("choice.yaml")
+    changes = {"extends": demo_config.name, "session_2": {"personal": "choice"}}
+    path.write_text(yaml.safe_dump(changes), encoding="utf-8")
+    site = Site(path, tmp_path)
+    assert simulate_study(site.engine, site.identity, 2, seed=0)[1] == {"finished": 2}
+    options = site.engine.options()
+    assert len({setup.style for setup in options}) == len(options) >= 1
+    choices = site.engine.store.all("SELECT code, value FROM answers WHERE step = 'choice'")
+    assert len(choices) == 2
+    for row in choices:
+        blocks = site.engine.store.all(
+            "SELECT setup FROM blocks WHERE code = ? AND condition = 'personal'", row["code"]
+        )
+        chosen = {Setup.model_validate_json(block["setup"]) for block in blocks}
+        assert chosen == {options[int(row["value"])]}
+    assert site.engine.example(0, 1)[:2] == b"\xff\xd8"
+    with pytest.raises(SafeError, match="does not exist"):
+        site.engine.example(len(options), 0)
+
+
 def test_feedback_loop_uses_the_observed_review_rates(
     completed: tuple[Site, Path], tmp_path: Path
 ) -> None:

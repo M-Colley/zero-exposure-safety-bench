@@ -112,7 +112,17 @@ const showForm = async (screen) => {
   return json("/api/step", { step: screen.step, answers });
 };
 
+/* The views come in random order, so that no position is preferred. */
+async function showChoice(screen) {
+  const option = (o) => `<label class="option"><input type="radio" name="setup" value="${Number(o.value)}" required>
+    <span>${STYLES[o.style]} ${o.show_uncertainty ? "The AI lists other plausible answers and marks uncertain advice." : "The AI gives one answer."}
+    Showing an original costs ${Number(o.reveal_cost)} points.</span>${o.examples.map((url) => `<img alt="Example" src="${escapeHtml(url)}">`).join("")}</label>`;
+  const answers = await form(`${screen.html}${screen.options.map(option).join("")}`, "Continue");
+  return json("/api/step", { step: screen.step, answers: { setup: Number(answers.setup) } });
+}
+
 const show = {
+  choice: showChoice,
   consent: showForm,
   form: showForm,
   survey: showSurvey,

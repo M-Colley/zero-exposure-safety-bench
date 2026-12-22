@@ -71,7 +71,11 @@ class Engine:
             for line in (config.data / "advice.jsonl").read_text(encoding="utf-8").splitlines()
         ]
         self.pool = ItemPool(advice)
-        self.files = {i.item_id: i.file for i in read_items(config.data / "items.jsonl")}
+        items = read_items(config.data / "items.jsonl")
+        self.files = {item.item_id: item.file for item in items}
+        # One photo with and one without a target; calibration photos do not occur in the study.
+        spare = {self.labels[i.label].target: i.item_id for i in items if i.split == "calibration"}
+        self.examples = [spare[key] for key in sorted(spare, reverse=True)]
         self._locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
         self._optimiser = threading.Semaphore(1)
         self._check_content()
@@ -97,7 +101,7 @@ class Engine:
         """Read every text and photo reference now, so gaps appear before participants do."""
         try:
             for step in self.schedule:
-                if step.kind == "text":
+                if step.kind in ("text", "choice"):
                     self._text(step.name)
                 elif step.kind != "block":
                     self._form(step)
@@ -125,7 +129,9 @@ class Engine:
         steps += [Step("practice_1", "block", 1, 100)]
         steps += [Step(f"block_1_{b}", "block", 1, b) for b in range(first.blocks + 1)]
         steps += [Step("about", "form", 1), Step("end_1", "text", 1)]
-        steps += [Step("intro_2", "text", 2), Step("practice_2", "block", 2, 100)]
+        steps += [Step("intro_2", "text", 2)]
+        steps += [Step("choice", "choice", 2)] if second.personal == "choice" else []
+        steps += [Step("practice_2", "block", 2, 100)]
         for b in range(len(CONDITIONS) * len(second.phases)):
             steps += [Step(f"block_2_{b}", "block", 2, b), Step(f"trust_{b}", "survey", 2, b)]
         return [*steps, Step("closing", "form", 2), Step("debrief", "text", 2)]
@@ -178,6 +184,8 @@ class Engine:
                 return self._block(code, step)
             if step.kind == "text":
                 return self._text(step.name, points=self.points(code, step.session))
+            if step.kind == "choice":
+                return self._choice(code)
             return {"screen": step.kind, "step": step.name, **self._form(step)}
 
     # Content
@@ -216,6 +224,29 @@ class Engine:
     def _check_block(self) -> int:
         """Block whose questionnaire holds the attention check."""
         return len(CONDITIONS) * len(self.config.session_2.phases) // 2
+
+    def options(self) -> list[Setup]:
+        """Setups from which people choose their personal setup."""
+        row = self.store.one("SELECT selection FROM frozen WHERE name = 'options'")
+        if row is None:
+            raise SafeError("The setups were frozen without options")
+        return [e.setup for e in Selection.model_validate_json(row["selection"]).pareto]
+
+    def _choice(self, code: str) -> dict[str, Any]:
+        options = self.options()
+        number = self.store.participant(code)["number"]
+        order = np.random.default_rng([self.config.seed, number]).permutation(len(options))
+        return self._text("choice") | {
+            "screen": "choice",
+            "options": [
+                {
+                    "value": int(i),
+                    "examples": [f"/api/example/{i}/{k}" for k in range(len(self.examples))],
+                    **options[i].model_dump(mode="json"),
+                }
+                for i in order
+            ],
+        }
 
     # Blocks
 
@@ -366,6 +397,13 @@ class Engine:
             return UNMASKED
         if condition == "standard":
             return self.config.session_2.standard
+        if condition == "personal" and self.config.session_2.personal == "choice":
+            answer = self.store.one(
+                "SELECT value FROM answers WHERE code = ? AND step = 'choice' AND item = 'setup'",
+                code,
+            )
+            assert answer is not None
+            return self.options()[int(answer["value"])]
         name = "group" if condition == "group" else code
         row = self.store.one("SELECT selection FROM frozen WHERE name = ?", name)
         if row is None:
@@ -461,28 +499,41 @@ class Engine:
         with self._locks[code]:
             self.store.participant(code, self.pilot)
             current = self.current(code)
-            if current is not None and current.name == step and current.kind != "block":
-                self.store.finish_step(code, step, answers)
+            if current is None or current.name != step or current.kind == "block":
+                return
+            if step == "choice" and answers.get("setup") not in range(len(self.options())):
+                raise SafeError("Please choose one of the views")
+            self.store.finish_step(code, step, answers)
 
     def photo(self, code: str, token: str, original: bool) -> bytes:
         """JPEG of a trial. The original is available only after it was revealed."""
         trial = self._open_trial(code, token)
         if original and trial["revealed_at"] is None:
             raise SafeError("The original has not been revealed")
-        rgb = read_rgb(self.config.data / "media" / self.files[trial["item_id"]])
-        if not original:
-            row = self.store.one(
-                "SELECT setup FROM blocks WHERE code=? AND session=? AND block=?",
-                code,
-                trial["session"],
-                trial["block"],
-            )
-            assert row is not None
-            setup = Setup.model_validate_json(row["setup"])
-            path = self.config.data / "segments" / f"{trial['item_id']}.png"
-            use_segments = setup.style is MaskStyle.SILHOUETTE and path.exists()
-            segments = read_segments(path) if use_segments else None
-            rgb = self.scale.apply(rgb, setup.style, setup.strength, segments)
+        if original:
+            return self._jpeg(trial["item_id"], UNMASKED)
+        row = self.store.one(
+            "SELECT setup FROM blocks WHERE code=? AND session=? AND block=?",
+            code,
+            trial["session"],
+            trial["block"],
+        )
+        assert row is not None
+        return self._jpeg(trial["item_id"], Setup.model_validate_json(row["setup"]))
+
+    def example(self, option: int, number: int) -> bytes:
+        """JPEG of an example photo under one of the options."""
+        options = self.options()
+        if option not in range(len(options)) or number not in range(len(self.examples)):
+            raise SafeError("This example does not exist")
+        return self._jpeg(self.examples[number], options[option])
+
+    def _jpeg(self, item_id: str, setup: Setup) -> bytes:
+        rgb = read_rgb(self.config.data / "media" / self.files[item_id])
+        path = self.config.data / "segments" / f"{item_id}.png"
+        use_segments = setup.style is MaskStyle.SILHOUETTE and path.exists()
+        segments = read_segments(path) if use_segments else None
+        rgb = self.scale.apply(rgb, setup.style, setup.strength, segments)
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
         return bytes(cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])[1])
 
@@ -496,6 +547,8 @@ class Engine:
         tolerance = self.config.accuracy_tolerance
         chosen = {"group": model.select(tolerance)}
         chosen |= {code: model.select(tolerance, person=code) for code in data}
+        if self.config.session_2.personal == "choice":
+            chosen["options"] = model.options(tolerance)
         self.store.freeze({name: s.model_dump_json() for name, s in chosen.items()})
         return chosen
 

@@ -314,18 +314,28 @@ class GroupModel:
             else front[predicted[front, 1].argmax()]
         )
 
-        def estimate(i: int) -> Estimate:
-            exposure, accuracy, log_time = predicted[i]
-            return Estimate(
-                setup=self.candidates[i],
-                exposure=float(np.clip(-exposure, 0.0, 1.0)),
-                accuracy=float(np.clip(accuracy, 0.0, 1.0)),
-                log_time=float(-log_time),
-            )
-
         return Selection(
-            chosen=estimate(int(chosen)),
+            chosen=self._estimate(chosen, predicted),
             within_tolerance=bool(len(allowed)),
             required_accuracy=required,
-            pareto=[estimate(int(i)) for i in front],
+            pareto=[self._estimate(i, predicted) for i in front],
+        )
+
+    def options(self, tolerance: float) -> Selection:
+        """Group setup and, in place of the Pareto set, the best allowed setup of each style."""
+        group = self.select(tolerance)
+        predicted = self.predict(self.candidates, None)
+        best: dict[MaskStyle, Estimate] = {}
+        for i in np.argsort(-predicted[:, 0], kind="stable"):  # lowest exposure first
+            if predicted[i, 1] >= group.required_accuracy:
+                best.setdefault(self.candidates[i].style, self._estimate(i, predicted))
+        return group.model_copy(update={"pareto": list(best.values()) or [group.chosen]})
+
+    def _estimate(self, i: Any, predicted: NDArray[np.float64]) -> Estimate:
+        exposure, accuracy, log_time = predicted[i]
+        return Estimate(
+            setup=self.candidates[int(i)],
+            exposure=float(np.clip(-exposure, 0.0, 1.0)),
+            accuracy=float(np.clip(accuracy, 0.0, 1.0)),
+            log_time=float(-log_time),
         )

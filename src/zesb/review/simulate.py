@@ -135,6 +135,8 @@ class SimulatedParticipant:
         rng = self.reviewer.rng
         answers: dict[str, Any] = {}
         step = next(s for s in self.engine.schedule if s.name == screen["step"])
+        if step.kind == "choice":
+            return {"answers": {"setup": screen["options"][0]["value"]}}
         form = self.engine.read_form(step)["items"] if step.kind != "text" else []
         checks = {item["id"]: item["expected"] for item in form if "expected" in item}
         for item in screen.get("items", []):

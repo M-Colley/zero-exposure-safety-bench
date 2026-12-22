@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
@@ -141,13 +141,19 @@ class OptimisationSession(BaseModel):
 
 
 class TestSession(BaseModel):
-    """Session 2: fixed setups in counterbalanced blocks, repeated in every phase."""
+    """Session 2: fixed setups in counterbalanced blocks, repeated in every phase.
+
+    ``personal: model`` takes the personal setup from the model over all people. With few trials
+    per person, this is often the group setup. ``personal: choice`` lets each person choose
+    between the best setups of all styles that keep the accuracy within the tolerance.
+    """
 
     __test__ = False
     model_config = STRICT
 
     phases: list[BlockPlan] = Field(min_length=1)
     standard: Setup
+    personal: Literal["model", "choice"] = "model"
     earliest_day: int = Field(default=6, ge=0)
     latest_day: int = Field(default=12, ge=0)
 

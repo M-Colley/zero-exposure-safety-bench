@@ -372,14 +372,18 @@ def freeze(config: ConfigOption, instance: InstanceOption) -> None:
     """Close session 1, choose the group and personal setups, and open session 2."""
     engine, _ = _open(config, instance)
     chosen = engine.freeze()
-    within = sum(s.within_tolerance for name, s in chosen.items() if name != "group")
-    group = chosen["group"]
+    group, options = chosen.pop("group"), chosen.pop("options", None)
+    within = sum(s.within_tolerance for s in chosen.values())
     typer.echo(f"Group setup: {group.chosen.setup.model_dump_json()}")
     typer.echo(
         f"Predicted exposure {group.chosen.exposure:.2f}, accuracy {group.chosen.accuracy:.2f}, "
         f"required accuracy {group.required_accuracy:.2f}"
     )
-    typer.echo(f"Personal setups within the tolerance: {within} of {len(chosen) - 1}")
+    same = sum(s.chosen.setup == group.chosen.setup for s in chosen.values())
+    typer.echo(f"Personal setups within the tolerance: {within} of {len(chosen)}")
+    typer.echo(f"Personal setups equal to the group setup: {same} of {len(chosen)}")
+    for option in options.pareto if options else []:
+        typer.echo(f"Option for the personal choice: {option.setup.model_dump_json()}")
 
 
 @app.command()
