@@ -26,7 +26,13 @@ from zesb.review.engine import CONDITIONS, WILLIAMS_SQUARE, Engine, open_engine
 from zesb.review.export import export_study, payment_rows, people_scale, waiting_rows
 from zesb.review.feedback import observed_rates
 from zesb.review.masking import MASKED_STYLES, MaskStyle
-from zesb.review.optimise import BlockResult, GroupModel, initial_setups, propose
+from zesb.review.optimise import (
+    BlockResult,
+    GroupModel,
+    Selection,
+    initial_setups,
+    propose,
+)
 from zesb.review.server import create_app, normalise_email
 from zesb.review.simulate import SimulatedParticipant
 from zesb.review.store import CODES_PER_MINUTE, PLACE_RESERVED, IdentityStore, now
@@ -462,7 +468,10 @@ def test_optimisation_log_and_payments(completed: tuple[Site, Path]) -> None:
 
 def test_people_can_choose_their_personal_setup(demo_config: Path, tmp_path: Path) -> None:
     path = demo_config.with_name("choice.yaml")
-    changes = {"extends": demo_config.name, "session_2": {"personal": "choice"}}
+    changes = {
+        "extends": demo_config.name,
+        "session_2": {"personal": "choice", "match_exposure": True},
+    }
     path.write_text(yaml.safe_dump(changes), encoding="utf-8")
     site = Site(path, tmp_path)
     assert simulate_study(site.engine, site.identity, 2, seed=0)[1] == {"finished": 2}
@@ -477,6 +486,15 @@ def test_people_can_choose_their_personal_setup(demo_config: Path, tmp_path: Pat
         chosen = {Setup.model_validate_json(block["setup"]) for block in blocks}
         assert chosen == {options[int(row["value"])]}
     assert site.engine.example(0, 1)[:2] == b"\xff\xd8"
+
+    frozen = {
+        row["name"]: Selection.model_validate_json(row["selection"]).chosen
+        for row in site.engine.store.all("SELECT name, selection FROM frozen")
+    }
+    assert frozen["standard"].setup.style is site.engine.config.session_2.standard.style
+    assert abs(frozen["standard"].exposure - frozen["group"].exposure) < 0.2
+    used = site.engine.store.all("SELECT setup FROM blocks WHERE condition = 'standard'")
+    assert {Setup.model_validate_json(r["setup"]) for r in used} == {frozen["standard"].setup}
     with pytest.raises(SafeError, match="does not exist"):
         site.engine.example(len(options), 0)
 

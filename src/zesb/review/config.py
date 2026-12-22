@@ -146,6 +146,10 @@ class TestSession(BaseModel):
     ``personal: model`` takes the personal setup from the model over all people. With few trials
     per person, this is often the group setup. ``personal: choice`` lets each person choose
     between the best setups of all styles that keep the accuracy within the tolerance.
+
+    ``match_exposure`` replaces the strength of ``standard`` by the one at which the model
+    predicts the exposure of the group setup. Without it, a difference between both setups can
+    come from the amount of detail alone.
     """
 
     __test__ = False
@@ -154,6 +158,7 @@ class TestSession(BaseModel):
     phases: list[BlockPlan] = Field(min_length=1)
     standard: Setup
     personal: Literal["model", "choice"] = "model"
+    match_exposure: bool = False
     earliest_day: int = Field(default=6, ge=0)
     latest_day: int = Field(default=12, ge=0)
 

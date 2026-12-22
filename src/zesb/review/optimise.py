@@ -227,6 +227,7 @@ class GroupModel:
     def __init__(self, space: DesignSpace, data: dict[str, Sequence[BlockResult]]) -> None:
         from botorch.models.gp_regression import SingleTaskGP
 
+        self.space = space
         self.encode = Encoder(space)
         self.candidates = space.setups()
         self.people = {code: float(i) for i, code in enumerate(data)}
@@ -331,10 +332,26 @@ class GroupModel:
                 best.setdefault(self.candidates[i].style, self._estimate(i, predicted))
         return group.model_copy(update={"pareto": list(best.values()) or [group.chosen]})
 
-    def _estimate(self, i: Any, predicted: NDArray[np.float64]) -> Estimate:
+    def matched(self, setup: Setup, selection: Selection) -> Selection:
+        """The given setup at the strength with the predicted exposure of a selected setup."""
+        strengths = self.space.strengths_of(setup.style)
+        variants = [setup.model_copy(update={"strength": s}) for s in strengths]
+        predicted = self.predict(variants, None)
+        closest = int(np.abs(-predicted[:, 0] - selection.chosen.exposure).argmin())
+        estimate = self._estimate(closest, predicted, variants)
+        return Selection(
+            chosen=estimate,
+            within_tolerance=estimate.accuracy >= selection.required_accuracy,
+            required_accuracy=selection.required_accuracy,
+            pareto=[estimate],
+        )
+
+    def _estimate(
+        self, i: Any, predicted: NDArray[np.float64], setups: Sequence[Setup] | None = None
+    ) -> Estimate:
         exposure, accuracy, log_time = predicted[i]
         return Estimate(
-            setup=self.candidates[int(i)],
+            setup=(setups or self.candidates)[int(i)],
             exposure=float(np.clip(-exposure, 0.0, 1.0)),
             accuracy=float(np.clip(accuracy, 0.0, 1.0)),
             log_time=float(-log_time),

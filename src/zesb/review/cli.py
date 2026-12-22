@@ -373,12 +373,18 @@ def freeze(config: ConfigOption, instance: InstanceOption) -> None:
     engine, _ = _open(config, instance)
     chosen = engine.freeze()
     group, options = chosen.pop("group"), chosen.pop("options", None)
+    standard = chosen.pop("standard", None)
     within = sum(s.within_tolerance for s in chosen.values())
     typer.echo(f"Group setup: {group.chosen.setup.model_dump_json()}")
     typer.echo(
         f"Predicted exposure {group.chosen.exposure:.2f}, accuracy {group.chosen.accuracy:.2f}, "
         f"required accuracy {group.required_accuracy:.2f}"
     )
+    if standard:
+        typer.echo(
+            f"Standard with matched exposure {standard.chosen.exposure:.2f}: "
+            f"{standard.chosen.setup.model_dump_json()}"
+        )
     same = sum(s.chosen.setup == group.chosen.setup for s in chosen.values())
     typer.echo(f"Personal setups within the tolerance: {within} of {len(chosen)}")
     typer.echo(f"Personal setups equal to the group setup: {same} of {len(chosen)}")

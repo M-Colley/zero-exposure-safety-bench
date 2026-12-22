@@ -395,7 +395,7 @@ class Engine:
         """Setup of a session 2 condition for one participant."""
         if condition == "unmasked":
             return UNMASKED
-        if condition == "standard":
+        if condition == "standard" and not self.config.session_2.match_exposure:
             return self.config.session_2.standard
         if condition == "personal" and self.config.session_2.personal == "choice":
             answer = self.store.one(
@@ -404,7 +404,7 @@ class Engine:
             )
             assert answer is not None
             return self.options()[int(answer["value"])]
-        name = "group" if condition == "group" else code
+        name = code if condition == "personal" else condition
         row = self.store.one("SELECT selection FROM frozen WHERE name = ?", name)
         if row is None:
             raise SafeError("No frozen setup exists for this participant")
@@ -549,6 +549,8 @@ class Engine:
         chosen |= {code: model.select(tolerance, person=code) for code in data}
         if self.config.session_2.personal == "choice":
             chosen["options"] = model.options(tolerance)
+        if self.config.session_2.match_exposure:
+            chosen["standard"] = model.matched(self.config.session_2.standard, chosen["group"])
         self.store.freeze({name: s.model_dump_json() for name, s in chosen.items()})
         return chosen
 
