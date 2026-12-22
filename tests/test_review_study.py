@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+import yaml
 
 pytest.importorskip("botorch")
 pytest.importorskip("fastapi")
@@ -117,6 +118,36 @@ def test_consent_is_required_and_personal_data_stay_separate(site: Site) -> None
     _, _ = _start(site, "bob@example.org")
     site.engine.store.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     assert b"example.org" not in site.engine.store.path.read_bytes()
+
+
+def test_invitation_links_work_without_an_address(site: Site) -> None:
+    token = site.identity.invite(1)[0]
+    client = TestClient(site.app)
+    assert client.get(f"/enter/{token}").status_code == 200
+    assert client.get("/api/screen").json()["screen"] == "consent"
+    assert TestClient(site.app).get("/enter/wrong").status_code == 404
+
+
+def test_fixed_setups_replace_the_optimiser_in_rotated_order(
+    demo_config: Path, tmp_path: Path
+) -> None:
+    raw = yaml.safe_load(demo_config.read_text(encoding="utf-8"))
+    fixed = [{"style": style, "strength": 0.5} for style in raw["session_1"]["space"]["styles"]]
+    raw["session_1"] |= {"blocks": 4, "fixed": fixed}
+    path = demo_config.with_name("fixed.yaml")
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    engine = open_engine(path, tmp_path)
+    expected = engine.config.session_1.fixed
+    steps = [s for s in engine.schedule if s.session == 1 and 0 < s.block < 100]
+    for number, code in enumerate(("P1", "P2")):
+        engine.store.participant(code)
+        setups = [engine._plan(code, step)[2] for step in steps]
+        assert setups == expected[number:] + expected[:number]
+
+    raw["session_1"]["fixed"] = fixed[:2]
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(SafeError, match="one setup per block"):
+        StudyConfig.load(path)
 
 
 # Trials

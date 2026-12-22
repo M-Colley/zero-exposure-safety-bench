@@ -92,7 +92,11 @@ class DesignSpace(BaseModel):
 
 
 class OptimisationSession(BaseModel):
-    """Session 1: unmasked baseline, then one setup per block chosen for each participant."""
+    """Session 1: unmasked baseline, then one setup per block chosen for each participant.
+
+    ``fixed`` replaces the optimiser by a given list of setups in rotated order. It serves
+    prototype reviews and is the fallback when the optimiser cannot be used.
+    """
 
     model_config = STRICT
 
@@ -100,11 +104,14 @@ class OptimisationSession(BaseModel):
     block: BlockPlan
     blocks: int = Field(default=15, gt=0)
     initial: int = Field(default=8, gt=0)
+    fixed: list[Setup] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _check(self) -> OptimisationSession:
         if self.initial > self.blocks:
             raise ValueError("initial designs must not exceed the number of blocks")
+        if self.fixed and len(self.fixed) != self.blocks:
+            raise ValueError("a fixed list needs one setup per block")
         return self
 
 

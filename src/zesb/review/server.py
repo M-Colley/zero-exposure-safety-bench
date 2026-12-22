@@ -15,7 +15,7 @@ from typing import Annotated, Any
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import FileResponse, JSONResponse, RedirectResponse
 
 from zesb.review.engine import Engine
 from zesb.review.store import IdentityStore
@@ -119,6 +119,9 @@ def create_app(
     async def explain(_: Request, exc: SafeError) -> JSONResponse:
         return JSONResponse({"detail": str(exc)}, status_code=400)
 
+    def remember(response: Response, token: str) -> None:
+        response.set_cookie(COOKIE, token, httponly=True, secure=secure_cookie, samesite="lax")
+
     def participant(zesb_login: Annotated[str | None, Cookie()] = None) -> str:
         code = identity.who(zesb_login)
         if code is None:
@@ -160,10 +163,17 @@ def create_app(
         token = identity.redeem(email, body.code)
         if token is None:
             raise HTTPException(400, "The code is wrong or no longer valid")
-        response.set_cookie(
-            COOKIE, token, httponly=True, secure=secure_cookie, samesite="strict", max_age=43_200
-        )
+        remember(response, token)
         return {"ok": True}
+
+    @app.get("/enter/{token}")
+    def enter(token: str) -> RedirectResponse:
+        """Personal invitation link; the token moves to a cookie and leaves the address bar."""
+        if identity.who(token) is None:
+            raise HTTPException(404, "This link is not valid")
+        response = RedirectResponse("/", status_code=303)
+        remember(response, token)
+        return response
 
     @app.get("/api/screen")
     def screen(code: Participant) -> dict[str, Any]:

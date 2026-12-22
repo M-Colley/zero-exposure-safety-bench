@@ -34,6 +34,7 @@ from zesb.review.sampling import ItemPool, supply
 from zesb.review.store import StudyStore, now
 from zesb.schemas import SafeError
 
+MARKDOWN = MarkdownIt("commonmark").enable("table")
 UNMASKED = Setup(style=MaskStyle.NONE)
 PRACTICE = Setup(style=MaskStyle.BLUR, strength=0.3, show_uncertainty=True, reveal_cost=5)
 CONDITIONS = ("unmasked", "standard", "group", "personal")
@@ -168,14 +169,14 @@ class Engine:
         source = self._read(f"{step}.md")
         for key, value in {**values, "targets": targets}.items():
             source = source.replace("{" + key + "}", str(value))
-        html = MarkdownIt().render(source)
+        html = MARKDOWN.render(source)
         return {"screen": "text", "step": step, "html": html, "final": final}
 
     def _form(self, step: Step) -> dict[str, Any]:
         name = "trust" if step.kind == "survey" else step.name
         content: dict[str, Any] = yaml.safe_load(self._read(f"{name}.yaml"))
         if "intro" in content:
-            content["intro"] = MarkdownIt().render(content["intro"])
+            content["intro"] = MARKDOWN.render(content["intro"])
         if step.kind == "survey" and step.block != self._check_block:
             content["items"] = [i for i in content["items"] if "expected" not in i]
         for item in content.get("items", []):
@@ -297,8 +298,11 @@ class Engine:
         if step.session == 1:
             if step.block == 0:
                 return "baseline", "unmasked", UNMASKED, self.config.session_1.block
-            history = self.block_results(code)[1:]
             person = self.store.participant(code)
+            if fixed := self.config.session_1.fixed:
+                setup = fixed[(step.block - 1 + person["number"]) % len(fixed)]
+                return "fixed", "fixed", setup, self.config.session_1.block
+            history = self.block_results(code)[1:]
             with self._optimiser:
                 setup, phase = propose(
                     history, self.config.session_1, seed=self.config.seed + 1000 * person["number"]

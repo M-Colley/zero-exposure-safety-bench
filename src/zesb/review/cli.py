@@ -338,6 +338,19 @@ def payments(config: ConfigOption, instance: InstanceOption) -> None:
 
 
 @app.command()
+def invite(
+    config: ConfigOption,
+    instance: InstanceOption,
+    url: Annotated[str, typer.Option("--url", help="Public address of the study website.")],
+    count: Annotated[int, typer.Option("--count", min=1)] = 1,
+) -> None:
+    """Print personal links for people who take part without giving an e-mail address."""
+    _, identity = _open(config, instance)
+    for token in identity.invite(count):
+        typer.echo(f"{url.rstrip('/')}/enter/{token}")
+
+
+@app.command()
 def withdraw(
     config: ConfigOption, instance: InstanceOption, email: Annotated[str, typer.Argument()]
 ) -> None:

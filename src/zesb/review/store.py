@@ -24,6 +24,7 @@ CODE_VALID = timedelta(minutes=20)
 CODE_INTERVAL = timedelta(seconds=30)
 MAX_ATTEMPTS = 5
 LOGIN_VALID = timedelta(hours=12)
+INVITATION_VALID = timedelta(days=60)
 
 STUDY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS participants(
@@ -160,12 +161,24 @@ class IdentityStore(Database):
                 (email, "P" + secrets.token_hex(4), now().isoformat()),
             )
             person = db.execute("SELECT code FROM people WHERE email = ?", (email,)).fetchone()
-            token = secrets.token_urlsafe(32)
             db.execute("DELETE FROM logins WHERE expires < ?", (now().isoformat(),))
-            db.execute(
-                "INSERT INTO logins VALUES (?, ?, ?)",
-                (_digest(token), person["code"], (now() + LOGIN_VALID).isoformat()),
+            return self._login(db, person["code"], LOGIN_VALID)
+
+    def invite(self, count: int) -> list[str]:
+        """Login tokens for people who take part without giving an address."""
+        with self.write() as db:
+            codes = ["P" + secrets.token_hex(4) for _ in range(count)]
+            db.executemany(
+                "INSERT INTO people(email, code, created) VALUES (?, ?, ?)",
+                [(f"invitation {code}", code, now().isoformat()) for code in codes],
             )
+            return [self._login(db, code, INVITATION_VALID) for code in codes]
+
+    @staticmethod
+    def _login(db: sqlite3.Connection, code: str, valid: timedelta) -> str:
+        token = secrets.token_urlsafe(32)
+        expires = (now() + valid).isoformat()
+        db.execute("INSERT INTO logins VALUES (?, ?, ?)", (_digest(token), code, expires))
         return token
 
     def who(self, token: str | None) -> str | None:

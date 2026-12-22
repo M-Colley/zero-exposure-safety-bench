@@ -31,6 +31,7 @@ ImageArray = NDArray[np.uint8]
 Transform = Callable[[ImageArray, Item], ImageArray]
 
 CHECKPOINTS = {
+    "resnet18": "microsoft/resnet-18",
     "convnext": "facebook/convnext-tiny-224",
     "clip": "openai/clip-vit-base-patch32",
     "siglip2": "google/siglip2-base-patch16-224",
