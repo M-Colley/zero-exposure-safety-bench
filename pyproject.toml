@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zero-exposure-safety-bench"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-exposure multimodal safety benchmark for graphic violence, terrorist content, and child abuse detection cascades"
 readme = "README.md"
 license = "Apache-2.0"
@@ -24,6 +24,7 @@ dependencies = [
     "openai>=2.0",
     "httpx>=0.28.1",
     "scikit-learn>=1.8",
+    "scipy>=1.16",
     "typer>=0.20",
 ]
 
@@ -32,7 +33,7 @@ inspect = ["inspect-ai>=0.3.200"]
 linux-vpdq = ["vpdq>=0.2.5 ; sys_platform == 'linux'"]
 
 [project.scripts]
-zesb = "zesb.cli:app"
+zesb = "zesb.cli:main"
 
 [dependency-groups]
 dev = [
@@ -67,6 +68,7 @@ module = [
     "cv2",
     "cv2.*",
     "scenedetect",
+    "scipy.stats",
     "sklearn.metrics",
 ]
 ignore_missing_imports = true

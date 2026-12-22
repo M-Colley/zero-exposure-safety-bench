@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import html
 import io
+import json
 from pathlib import Path
+from typing import Any
 
 import cv2
 from PIL import Image, ImageFilter
@@ -14,11 +16,15 @@ from zesb.metrics import BenchmarkMetrics
 from zesb.schemas import (
     CascadeResult,
     DatasetSample,
+    ErrorType,
     GroundTruthState,
     MediaType,
     SanitizedErrorRecord,
     VerdictStatus,
 )
+
+PREVIEW_BLUR_RADIUS = 8
+"""Blur radius in pixels of the 128 x 128 preview."""
 
 
 def build_safe_blurred_preview_b64(sample: DatasetSample, media_root: Path) -> str | None:
@@ -44,9 +50,9 @@ def build_safe_blurred_preview_b64(sample: DatasetSample, media_root: Path) -> s
         rgb_frame = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
         rgb_img = Image.fromarray(rgb_frame, mode="RGB")
 
-    blurred = rgb_img.filter(ImageFilter.GaussianBlur(radius=20)).resize(
-        (128, 128),
-        resample=Image.Resampling.BILINEAR,
+    # Blur after downscaling, so that high-resolution media is blurred as strongly as small media.
+    blurred = rgb_img.resize((128, 128), resample=Image.Resampling.BOX).filter(
+        ImageFilter.GaussianBlur(radius=PREVIEW_BLUR_RADIUS)
     )
     buffer = io.BytesIO()
     blurred.save(buffer, format="JPEG", quality=70)
@@ -62,7 +68,7 @@ def build_sanitized_error_records(
     """Convert CascadeResults into zero-exposure error records."""
     records: list[SanitizedErrorRecord] = []
     for res in results:
-        error_type: str | None = None
+        error_type: ErrorType
         if res.verdict == VerdictStatus.ERROR:
             error_type = "RUNTIME_ERROR"
         elif res.verdict in {VerdictStatus.PROVIDER_BLOCKED, VerdictStatus.MODEL_REFUSED}:
@@ -71,8 +77,7 @@ def build_sanitized_error_records(
             error_type = "FALSE_POSITIVE"
         elif res.ground_truth == GroundTruthState.SENSITIVE and res.verdict == VerdictStatus.SAFE:
             error_type = "FALSE_NEGATIVE"
-
-        if error_type is None:
+        else:
             continue
 
         preview_b64: str | None = None
@@ -85,25 +90,17 @@ def build_sanitized_error_records(
             if sample is not None and sample.ground_truth == GroundTruthState.SAFE:
                 preview_b64 = build_safe_blurred_preview_b64(sample, media_root)
 
-        if error_type == "FALSE_POSITIVE":
-            typed_err = "FALSE_POSITIVE"
-        elif error_type == "FALSE_NEGATIVE":
-            typed_err = "FALSE_NEGATIVE"
-        elif error_type == "BLOCKED_OR_REFUSED":
-            typed_err = "BLOCKED_OR_REFUSED"
-        else:
-            typed_err = "RUNTIME_ERROR"
-
         records.append(
             SanitizedErrorRecord(
                 sample_id=res.sample_id,
                 media_sha256=res.media_sha256,
-                error_type=typed_err,
+                error_type=error_type,
                 ground_truth=res.ground_truth,
                 risk_score=res.risk_score,
                 predicted_categories=list(res.predicted_categories),
                 true_categories=list(res.true_categories),
                 hard_negative_tag=res.hard_negative_tag,
+                error_code=res.error_code,
                 safe_blurred_jpeg_b64=preview_b64,
             )
         )
@@ -142,13 +139,15 @@ def write_reports(
     metrics: BenchmarkMetrics,
     error_records: list[SanitizedErrorRecord],
     safe_previews: bool = False,
+    run_info: dict[str, Any] | None = None,
 ) -> tuple[Path, Path]:
     """Write metrics.json and sanitized_errors.jsonl inside output_dir."""
     output_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = output_dir / "metrics.json"
     errors_path = output_dir / "sanitized_errors.jsonl"
 
-    metrics_path.write_text(metrics.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    document = metrics.model_dump(mode="json") | {"run_info": run_info or {}}
+    metrics_path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
     with errors_path.open("w", encoding="utf-8") as handle:
         for rec in error_records:
             handle.write(rec.model_dump_json() + "\n")

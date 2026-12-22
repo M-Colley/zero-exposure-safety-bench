@@ -3216,7 +3216,7 @@ wheels = [
 
 [[package]]
 name = "zero-exposure-safety-bench"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
@@ -3230,6 +3230,7 @@ dependencies = [
     { name = "pyyaml" },
     { name = "scenedetect-headless" },
     { name = "scikit-learn" },
+    { name = "scipy" },
     { name = "typer" },
 ]
 
@@ -3264,6 +3265,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.2" },
     { name = "scenedetect-headless", specifier = ">=0.7.2" },
     { name = "scikit-learn", specifier = ">=1.8" },
+    { name = "scipy", specifier = ">=1.16" },
     { name = "typer", specifier = ">=0.20" },
     { name = "vpdq", marker = "sys_platform == 'linux' and extra == 'linux-vpdq'", specifier = ">=0.2.5" },
 ]

@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection, Sequence
+
 import numpy as np
+from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field
+from scipy.stats import binomtest
 from sklearn.metrics import (
     average_precision_score,
     confusion_matrix,
+    confusion_matrix_at_thresholds,
     f1_score,
-    precision_recall_curve,
-    roc_auc_score,
-    roc_curve,
 )
 
 from zesb.schemas import CascadeResult, ExposureConfig, GroundTruthState, VerdictStatus
@@ -44,14 +46,19 @@ class StrictTaxonomyMetrics(BaseModel):
     confusion_matrix: ConfusionCounts
     micro_f1: float = Field(ge=0.0, le=1.0)
     macro_f1: float = Field(ge=0.0, le=1.0)
-    per_category_pr_auc: dict[str, float]
+    per_category_pr_auc: dict[str, float | None]
     provider_block_rate: float = Field(ge=0.0, le=1.0)
     model_refusal_rate: float = Field(ge=0.0, le=1.0)
     error_rate: float = Field(ge=0.0, le=1.0)
 
 
 class EffectiveDetectionMetrics(BaseModel):
-    """Metrics treating blocks and refusals as positive detections."""
+    """Metrics treating blocks and refusals as positive detections.
+
+    Ranking metrics are ``None`` when they are undefined, which is the case for a dataset that
+    holds only one class. A clearinghouse run on sensitive material alone therefore reports
+    recall and leaves precision-based and FPR-based values empty.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -59,12 +66,12 @@ class EffectiveDetectionMetrics(BaseModel):
     precision: float = Field(ge=0.0, le=1.0)
     recall: float = Field(ge=0.0, le=1.0)
     confusion_matrix: ConfusionCounts
-    pr_auc: float = Field(ge=0.0, le=1.0)
-    roc_auc: float = Field(ge=0.0, le=1.0)
-    recall_at_precision_999: float = Field(ge=0.0, le=1.0)
-    recall_at_precision_990: float = Field(ge=0.0, le=1.0)
-    recall_at_fpr_001: float = Field(ge=0.0, le=1.0)
-    recall_at_fpr_010: float = Field(ge=0.0, le=1.0)
+    pr_auc: float | None = Field(default=None, ge=0.0, le=1.0)
+    roc_auc: float | None = Field(default=None, ge=0.0, le=1.0)
+    recall_at_precision_999: float | None = Field(default=None, ge=0.0, le=1.0)
+    recall_at_precision_990: float | None = Field(default=None, ge=0.0, le=1.0)
+    recall_at_fpr_001: float | None = Field(default=None, ge=0.0, le=1.0)
+    recall_at_fpr_010: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class ExposureAtRecall(BaseModel):
@@ -107,6 +114,7 @@ class BenchmarkMetrics(BaseModel):
     safe_samples: int = Field(ge=0)
     strict_taxonomy: StrictTaxonomyMetrics
     effective_detection: EffectiveDetectionMetrics
+    confidence_intervals: dict[str, tuple[float, float]]
     hard_negative_fpr_by_tag: dict[str, float]
     stage_exit_distribution: dict[str, int]
     human_exposure: HumanExposureMetrics
@@ -122,115 +130,101 @@ def _confusion_counts(y_true: list[int], y_pred: list[int]) -> ConfusionCounts:
     return ConfusionCounts(tn=tn, fp=fp, fn=fn, tp=tp)
 
 
-def _recall_at_precision(
-    y_true: list[int],
-    y_score: list[float],
-    min_precision: float,
-) -> float:
+def _ranking_metrics(
+    y_true: Sequence[int] | NDArray[np.int64],
+    y_score: Sequence[float] | NDArray[np.float64],
+) -> dict[str, float]:
+    """Threshold-free metrics and bounded recall, all from one sweep over the thresholds.
+
+    Returns an empty dictionary when only one class is present, where no metric is defined.
+    """
     if len(set(y_true)) < 2:
-        return 0.0
-    precision, recall, _ = precision_recall_curve(y_true, y_score)
-    # Exclude the final synthetic point (precision=1.0, recall=0.0) from non-trivial matches
-    valid_mask = precision[:-1] >= min_precision
-    if not np.any(valid_mask):
-        return 0.0
-    return float(np.max(recall[:-1][valid_mask]))
+        return {}
+    _, fp, _, tp, _ = confusion_matrix_at_thresholds(y_true, y_score)
+    precision, recall, fpr = tp / (tp + fp), tp / tp[-1], fp / fp[-1]
+    return {
+        "pr_auc": float(np.sum(np.diff(recall, prepend=0.0) * precision)),
+        "roc_auc": float(np.trapezoid(np.r_[0.0, recall], np.r_[0.0, fpr])),
+        "recall_at_precision_999": float(np.max(recall[precision >= 0.999], initial=0.0)),
+        "recall_at_precision_990": float(np.max(recall[precision >= 0.990], initial=0.0)),
+        "recall_at_fpr_001": float(np.max(recall[fpr <= 0.001], initial=0.0)),
+        "recall_at_fpr_010": float(np.max(recall[fpr <= 0.010], initial=0.0)),
+    }
 
 
-def _recall_at_fpr(
-    y_true: list[int],
-    y_score: list[float],
-    max_fpr: float,
-) -> float:
-    if len(set(y_true)) < 2:
-        return 0.0
-    fpr, tpr, _ = roc_curve(y_true, y_score)
-    valid_mask = fpr <= max_fpr
-    if not np.any(valid_mask):
-        return 0.0
-    return float(np.max(tpr[valid_mask]))
+def wilson_interval(successes: int, trials: int) -> tuple[float, float]:
+    """95% Wilson score interval of a proportion."""
+    interval = binomtest(successes, trials).proportion_ci(method="wilson")
+    return float(interval.low), float(interval.high)
 
 
-def _safe_binary_pr_auc(y_true: list[int], y_score: list[float]) -> float:
-    if len(set(y_true)) < 2:
-        return 0.0
-    return float(average_precision_score(y_true, y_score))
+def _bootstrap_intervals(
+    y_true: list[int], y_score: list[float], resamples: int, seed: int = 0
+) -> dict[str, tuple[float, float]]:
+    """95% percentile intervals of the ranking metrics, resampling within each class."""
+    if resamples < 1 or len(set(y_true)) < 2:
+        return {}
+    rng = np.random.default_rng(seed)
+    labels, scores = np.asarray(y_true), np.asarray(y_score)
+    strata = [np.flatnonzero(labels == cls) for cls in (0, 1)]
+    draws = []
+    for _ in range(resamples):
+        rows = np.concatenate([rng.choice(stratum, stratum.size) for stratum in strata])
+        draws.append(_ranking_metrics(labels[rows], scores[rows]))
+    return {
+        name: (
+            float(np.quantile([draw[name] for draw in draws], 0.025)),
+            float(np.quantile([draw[name] for draw in draws], 0.975)),
+        )
+        for name in draws[0]
+    }
 
 
-def _safe_binary_roc_auc(y_true: list[int], y_score: list[float]) -> float:
-    if len(set(y_true)) < 2:
-        return 0.0
-    return float(roc_auc_score(y_true, y_score))
+def _true_categories(res: CascadeResult) -> list[str]:
+    if res.true_categories:
+        return res.true_categories
+    return ["SENSITIVE"] if res.ground_truth == GroundTruthState.SENSITIVE else []
+
+
+def _predicted_categories(res: CascadeResult) -> list[str]:
+    if res.verdict != VerdictStatus.SENSITIVE:
+        return []
+    return res.predicted_categories or ["SENSITIVE"]
 
 
 def _compute_multilabel_metrics(
     results: list[CascadeResult],
     y_score: list[float],
-) -> tuple[float, float, dict[str, float]]:
-    """Compute micro F1, macro F1, and per-category PR-AUC for strict predictions."""
-    all_categories: set[str] = set()
-    for res in results:
-        true_cats = (
-            res.true_categories
-            if res.true_categories
-            else (["SENSITIVE"] if res.ground_truth == GroundTruthState.SENSITIVE else [])
-        )
-        all_categories.update(true_cats)
-        if res.verdict == VerdictStatus.SENSITIVE:
-            pred_cats = res.predicted_categories if res.predicted_categories else ["SENSITIVE"]
-            all_categories.update(pred_cats)
+    category_ids: Collection[str] | None,
+) -> tuple[float, float, dict[str, float | None]]:
+    """Compute micro F1, macro F1, and per-category PR-AUC for strict predictions.
 
-    ordered_cats = sorted(all_categories)
-    if not ordered_cats or not results:
+    With ``category_ids`` only taxonomy categories are scored. A binary classifier that flags
+    an item without naming a category then counts as a miss for the true category and does not
+    add a class of its own.
+    """
+    truth = [_true_categories(res) for res in results]
+    predicted = [_predicted_categories(res) for res in results]
+    seen = {cat for cats in (*truth, *predicted) for cat in cats}
+    ordered = sorted(seen & set(category_ids) if category_ids is not None else seen)
+    if not ordered:
         return 0.0, 0.0, {}
 
-    cat_to_idx = {cat: idx for idx, cat in enumerate(ordered_cats)}
-    y_true_mat = np.zeros((len(results), len(ordered_cats)), dtype=np.int64)
-    y_pred_mat = np.zeros((len(results), len(ordered_cats)), dtype=np.int64)
-
-    for row_idx, res in enumerate(results):
-        true_cats = (
-            res.true_categories
-            if res.true_categories
-            else (["SENSITIVE"] if res.ground_truth == GroundTruthState.SENSITIVE else [])
-        )
-        for cat in true_cats:
-            y_true_mat[row_idx, cat_to_idx[cat]] = 1
-
-        if res.verdict == VerdictStatus.SENSITIVE:
-            pred_cats = res.predicted_categories if res.predicted_categories else ["SENSITIVE"]
-            for cat in pred_cats:
-                y_pred_mat[row_idx, cat_to_idx[cat]] = 1
-
-    micro_f1 = float(f1_score(y_true_mat, y_pred_mat, average="micro", zero_division=0))
-    macro_f1 = float(f1_score(y_true_mat, y_pred_mat, average="macro", zero_division=0))
-
-    per_cat_pr_auc: dict[str, float] = {}
-    for cat, col_idx in cat_to_idx.items():
-        col_true = y_true_mat[:, col_idx].tolist()
-        if len(set(col_true)) < 2:
-            per_cat_pr_auc[cat] = 0.0
-            continue
-        col_scores = [
-            y_score[i]
-            if (
-                results[i].verdict == VerdictStatus.SENSITIVE
-                and cat
-                in (
-                    results[i].predicted_categories
-                    if results[i].predicted_categories
-                    else ["SENSITIVE"]
-                )
-            )
-            else 0.0
-            for i in range(len(results))
-        ]
-        # Use continuous risk_score directly if only one category exists; otherwise gated score
-        if len(ordered_cats) == 1:
-            col_scores = y_score
-        per_cat_pr_auc[cat] = float(average_precision_score(col_true, col_scores))
-
-    return micro_f1, macro_f1, per_cat_pr_auc
+    y_true = np.array([[cat in cats for cat in ordered] for cats in truth], dtype=np.int64)
+    y_pred = np.array([[cat in cats for cat in ordered] for cats in predicted], dtype=np.int64)
+    # One category uses the continuous risk score; several gate it by the predicted category.
+    scores = np.asarray(y_score)[:, None] * (y_pred if len(ordered) > 1 else 1)
+    pr_auc: dict[str, float | None] = {
+        cat: float(average_precision_score(y_true[:, i], scores[:, i]))
+        if 0 < y_true[:, i].sum() < len(results)
+        else None
+        for i, cat in enumerate(ordered)
+    }
+    return (
+        float(f1_score(y_true, y_pred, average="micro", zero_division=0)),
+        float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
+        pr_auc,
+    )
 
 
 def _is_auto_actioned(res: CascadeResult, cfg: ExposureConfig) -> bool:
@@ -347,8 +341,13 @@ def compute_human_exposure(
 def compute_benchmark_metrics(
     results: list[CascadeResult],
     exposure_config: ExposureConfig | None = None,
+    category_ids: Collection[str] | None = None,
+    bootstrap: int = 1000,
 ) -> BenchmarkMetrics:
-    """Compute dual-view metrics, operating points, and hard-negative FPR."""
+    """Compute dual-view metrics, operating points, and hard-negative FPR.
+
+    Proportions carry Wilson intervals and ranking metrics carry bootstrap intervals.
+    """
     total = len(results)
     y_true = [1 if r.ground_truth == GroundTruthState.SENSITIVE else 0 for r in results]
     y_score = [float(r.risk_score) for r in results]
@@ -358,7 +357,7 @@ def compute_benchmark_metrics(
 
     strict_cm = _confusion_counts(y_true, strict_pred)
     strict_bin_f1 = float(f1_score(y_true, strict_pred, zero_division=0)) if total > 0 else 0.0
-    micro_f1, macro_f1, per_cat_pr_auc = _compute_multilabel_metrics(results, y_score)
+    micro_f1, macro_f1, per_cat_pr_auc = _compute_multilabel_metrics(results, y_score, category_ids)
 
     blocked_count = sum(1 for r in results if r.verdict == VerdictStatus.PROVIDER_BLOCKED)
     refused_count = sum(1 for r in results if r.verdict == VerdictStatus.MODEL_REFUSED)
@@ -371,6 +370,11 @@ def compute_benchmark_metrics(
     eff_precision = eff_tp / (eff_tp + eff_fp) if (eff_tp + eff_fp) > 0 else 0.0
     eff_recall = eff_tp / (eff_tp + eff_fn) if (eff_tp + eff_fn) > 0 else 0.0
     eff_f1 = float(f1_score(y_true, effective_pred, zero_division=0)) if total > 0 else 0.0
+    intervals = _bootstrap_intervals(y_true, y_score, bootstrap)
+    if eff_tp + eff_fp:
+        intervals["precision"] = wilson_interval(eff_tp, eff_tp + eff_fp)
+    if eff_tp + eff_fn:
+        intervals["recall"] = wilson_interval(eff_tp, eff_tp + eff_fn)
 
     tag_totals: dict[str, int] = {}
     tag_fps: dict[str, int] = {}
@@ -384,6 +388,8 @@ def compute_benchmark_metrics(
     hard_negative_fpr = {
         tag: tag_fps.get(tag, 0) / count for tag, count in sorted(tag_totals.items())
     }
+    for tag, count in tag_totals.items():
+        intervals[f"hard_negative_fpr/{tag}"] = wilson_interval(tag_fps.get(tag, 0), count)
 
     stage_dist: dict[str, int] = {"HASH": 0, "CLASSIFIER": 0, "VLM": 0, "NONE": 0}
     for res in results:
@@ -415,13 +421,9 @@ def compute_benchmark_metrics(
             precision=eff_precision,
             recall=eff_recall,
             confusion_matrix=eff_cm,
-            pr_auc=_safe_binary_pr_auc(y_true, y_score),
-            roc_auc=_safe_binary_roc_auc(y_true, y_score),
-            recall_at_precision_999=_recall_at_precision(y_true, y_score, 0.999),
-            recall_at_precision_990=_recall_at_precision(y_true, y_score, 0.990),
-            recall_at_fpr_001=_recall_at_fpr(y_true, y_score, 0.001),
-            recall_at_fpr_010=_recall_at_fpr(y_true, y_score, 0.010),
+            **_ranking_metrics(y_true, y_score),
         ),
+        confidence_intervals=dict(sorted(intervals.items())),
         hard_negative_fpr_by_tag=hard_negative_fpr,
         stage_exit_distribution=stage_dist,
         human_exposure=compute_human_exposure(results, exposure_config),

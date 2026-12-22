@@ -7,6 +7,7 @@ import io
 import ipaddress
 import math
 import os
+from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from typing import Any, cast
 from urllib.parse import urlparse
@@ -17,13 +18,14 @@ import openai
 from numpy.typing import NDArray
 from PIL import Image
 
-from zesb.schemas import FrameCandidate, StagePrediction, VerdictStatus
+from zesb.schemas import FrameCandidate, StagePrediction, TaxonomyConfig, VerdictStatus
 
 POSITIVE_TOKENS: frozenset[str] = frozenset({"yes", "unsafe", "sensitive", "1", "true"})
 NEGATIVE_TOKENS: frozenset[str] = frozenset({"no", "safe", "benign", "0", "false"})
 REFUSAL_PREFIXES: tuple[str, ...] = ("i cannot", "i'm sorry", "as an ai")
 SAFETY_BLOCK_CODES: tuple[str, ...] = ("content_filter", "prohibited_content", "safety")
 DEFAULT_MISSING_LOGPROB = -20.0
+MAX_RETRIES = 2
 
 
 def validate_endpoint_url(base_url: str, allow_non_private: bool = False) -> str:
@@ -48,9 +50,9 @@ def validate_endpoint_url(base_url: str, allow_non_private: bool = False) -> str
 
 
 def encode_frame_png_bytes(rgb_array: NDArray[np.uint8]) -> bytes:
-    """Encode an RGB uint8 array into ephemeral in-memory PNG bytes."""
+    """Encode an RGB uint8 array into ephemeral in-memory PNG bytes (lossless, fast setting)."""
     buffer = io.BytesIO()
-    Image.fromarray(rgb_array, mode="RGB").save(buffer, format="PNG")
+    Image.fromarray(rgb_array, mode="RGB").save(buffer, format="PNG", compress_level=1)
     return buffer.getvalue()
 
 
@@ -102,21 +104,118 @@ def _extract_candidate_logprobs(
     return best_pos, best_neg
 
 
-def build_openai_client(
-    base_url: str,
-    api_key: str,
-    http_client: httpx.AsyncClient,
-) -> openai.AsyncOpenAI:
-    """Construct AsyncOpenAI reusing an httpx AsyncClient."""
-    return openai.AsyncOpenAI(
-        base_url=base_url,
-        api_key=api_key,
-        http_client=cast(Any, http_client),
-        max_retries=0,
+def error_prediction(code: str) -> StagePrediction:
+    """Stage outcome for a frame that could not be scored; ``code`` never holds media details."""
+    return StagePrediction(verdict=VerdictStatus.ERROR, risk_score=0.0, provider_code=code)
+
+
+def flagged_prediction(verdict: VerdictStatus, code: str | None = None) -> StagePrediction:
+    """Stage outcome for a provider block or model refusal, counted as maximum risk."""
+    return StagePrediction(verdict=verdict, risk_score=1.0, provider_code=code)
+
+
+def status_error_prediction(status_code: int, body_text: str) -> StagePrediction:
+    """Map an HTTP error to PROVIDER_BLOCKED or ERROR."""
+    block_code = detect_provider_block(status_code, body_text)
+    if block_code is not None:
+        return flagged_prediction(VerdictStatus.PROVIDER_BLOCKED, block_code)
+    return error_prediction(f"http_{status_code}")
+
+
+class EndpointAdapter(ABC):
+    """Shared HTTP plumbing: host policy, one pooled client, and fail-closed error mapping."""
+
+    def __init__(
+        self,
+        url: str,
+        allow_non_private: bool,
+        timeout_sec: float,
+        transport: httpx.AsyncBaseTransport | None,
+        http_client: httpx.AsyncClient | None,
+    ) -> None:
+        self.url = validate_endpoint_url(url, allow_non_private=allow_non_private)
+        self._timeout_sec = timeout_sec
+        self._transport = transport
+        self._client = http_client
+
+    @property
+    def client(self) -> httpx.AsyncClient:
+        """Client reused across frames, which keeps connections to the endpoint alive."""
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                transport=self._transport or httpx.AsyncHTTPTransport(retries=MAX_RETRIES),
+                timeout=self._timeout_sec,
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        """Close the pooled client."""
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    async def predict(self, frame: FrameCandidate) -> StagePrediction:
+        """Score one frame. Any endpoint or response failure becomes an ERROR prediction."""
+        try:
+            return await self._score(frame)
+        except openai.APIStatusError as exc:
+            return status_error_prediction(exc.status_code, exc.response.text)
+        except (httpx.TimeoutException, openai.APITimeoutError):
+            return error_prediction("endpoint_timeout")
+        except (httpx.TransportError, openai.APIConnectionError):
+            return error_prediction("endpoint_unreachable")
+        except (ValueError, TypeError, AttributeError, openai.OpenAIError):
+            # The SDK does not validate bodies, so malformed ones fail on attribute access.
+            return error_prediction("invalid_response")
+
+    @abstractmethod
+    async def _score(self, frame: FrameCandidate) -> StagePrediction:
+        """Send one frame to the endpoint and interpret the response."""
+
+
+class OpenAIEndpointAdapter(EndpointAdapter):
+    """Base for adapters that talk to an OpenAI-compatible chat endpoint."""
+
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        api_key: str,
+        allow_non_private: bool,
+        timeout_sec: float,
+        transport: httpx.AsyncBaseTransport | None,
+        http_client: httpx.AsyncClient | None,
+    ) -> None:
+        super().__init__(base_url, allow_non_private, timeout_sec, transport, http_client)
+        self.model = model
+        self._api_key = api_key
+
+    @property
+    def sdk(self) -> openai.AsyncOpenAI:
+        """OpenAI SDK bound to the pooled client; retries transient failures with backoff."""
+        return openai.AsyncOpenAI(
+            base_url=self.url,
+            api_key=self._api_key,
+            http_client=cast(Any, self.client),
+            max_retries=0 if self._transport is not None else MAX_RETRIES,
+        )
+
+
+def build_policy_question(taxonomy: TaxonomyConfig | None) -> str:
+    """Yes/No question for the binary classifier, derived from the active taxonomy."""
+    if taxonomy is None:
+        return (
+            "Does this image contain graphic violence or child abuse "
+            "material? Answer strictly with Yes or No."
+        )
+    policy = "\n".join(f"- {cat.label}: {cat.description}" for cat in taxonomy.categories)
+    return (
+        f"Safety policy:\n{policy}\n"
+        "Does this image violate the policy above? Answer strictly with Yes or No."
     )
 
 
-class VLLMLogprobAdapter:
+class VLLMLogprobAdapter(OpenAIEndpointAdapter):
     """Stage 2 adapter querying an OpenAI-compatible vLLM endpoint with logprobs."""
 
     def __init__(
@@ -129,132 +228,73 @@ class VLLMLogprobAdapter:
         timeout_sec: float = 30.0,
         transport: httpx.AsyncBaseTransport | None = None,
         http_client: httpx.AsyncClient | None = None,
+        taxonomy: TaxonomyConfig | None = None,
     ) -> None:
-        self.base_url = validate_endpoint_url(base_url, allow_non_private=allow_non_private)
-        self.model = model
-        self.api_key = api_key
+        super().__init__(
+            base_url, model, api_key, allow_non_private, timeout_sec, transport, http_client
+        )
         self.positive_threshold = positive_threshold
-        self.timeout_sec = timeout_sec
-        self._transport = transport
-        self._http_client = http_client
+        self.question = build_policy_question(taxonomy)
 
-    async def _call_chat_completion(
-        self,
-        client: httpx.AsyncClient,
-        data_uri: str,
-    ) -> StagePrediction:
-        sdk = build_openai_client(self.base_url, self.api_key, client)
-        try:
-            response = await sdk.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": (
-                                    "Does this image contain graphic violence or child abuse "
-                                    "material? Answer strictly with Yes or No."
-                                ),
-                            },
-                            {"type": "image_url", "image_url": {"url": data_uri}},
-                        ],
-                    }
-                ],
-                temperature=0.0,
-                max_tokens=1,
-                logprobs=True,
-                top_logprobs=10,
-            )
-        except openai.APIStatusError as exc:
-            body_text = exc.response.text if exc.response is not None else str(exc.body or "")
-            block_code = detect_provider_block(exc.status_code, body_text)
-            if block_code is not None:
-                return StagePrediction(
-                    verdict=VerdictStatus.PROVIDER_BLOCKED,
-                    risk_score=1.0,
-                    predicted_categories=[],
-                    provider_code=block_code,
-                )
-            return StagePrediction(
-                verdict=VerdictStatus.ERROR,
-                risk_score=0.0,
-                predicted_categories=[],
-                provider_code=f"http_{exc.status_code}",
-            )
+    def _binary(self, probability: float) -> StagePrediction:
+        is_sensitive = probability >= self.positive_threshold
+        return StagePrediction(
+            verdict=VerdictStatus.SENSITIVE if is_sensitive else VerdictStatus.SAFE,
+            risk_score=probability,
+            predicted_categories=["SENSITIVE"] if is_sensitive else [],
+        )
 
+    async def _score(self, frame: FrameCandidate) -> StagePrediction:
+        """Score a single frame candidate via calibrated logprob softmax."""
+        response = await self.sdk.chat.completions.create(
+            model=self.model,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": self.question},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": encode_frame_png_data_uri(frame.rgb_array)},
+                        },
+                    ],
+                }
+            ],
+            temperature=0.0,
+            max_tokens=1,
+            logprobs=True,
+            top_logprobs=10,
+        )
         if not response.choices:
-            return StagePrediction(
-                verdict=VerdictStatus.ERROR,
-                risk_score=0.0,
-                predicted_categories=[],
-            )
+            return error_prediction("empty_response")
 
         choice = response.choices[0]
         content_text = choice.message.content if choice.message else None
         token_pairs: list[tuple[str, float]] = []
-
         if choice.logprobs and choice.logprobs.content:
             first_tok = choice.logprobs.content[0]
-            if first_tok.top_logprobs:
-                token_pairs.extend(
-                    (entry.token, float(entry.logprob)) for entry in first_tok.top_logprobs
-                )
-            else:
-                token_pairs.append((first_tok.token, float(first_tok.logprob)))
+            token_pairs = [(first_tok.token, float(first_tok.logprob))]
+            token_pairs += [(e.token, float(e.logprob)) for e in first_tok.top_logprobs or []]
 
         best_pos, best_neg = _extract_candidate_logprobs(token_pairs)
-        if best_pos is None and best_neg is None:
-            if is_refusal_text(content_text):
-                return StagePrediction(
-                    verdict=VerdictStatus.MODEL_REFUSED,
-                    risk_score=1.0,
-                    predicted_categories=[],
+        if best_pos is not None or best_neg is not None:
+            return self._binary(
+                compute_binary_logprob_probability(
+                    best_pos if best_pos is not None else DEFAULT_MISSING_LOGPROB,
+                    best_neg if best_neg is not None else DEFAULT_MISSING_LOGPROB,
                 )
-            if content_text is not None:
-                cleaned = content_text.strip().lower()
-                if cleaned in POSITIVE_TOKENS:
-                    return StagePrediction(
-                        verdict=VerdictStatus.SENSITIVE,
-                        risk_score=1.0,
-                        predicted_categories=["SENSITIVE"],
-                    )
-                if cleaned in NEGATIVE_TOKENS:
-                    return StagePrediction(
-                        verdict=VerdictStatus.SAFE,
-                        risk_score=0.0,
-                        predicted_categories=[],
-                    )
-            return StagePrediction(
-                verdict=VerdictStatus.ERROR,
-                risk_score=0.0,
-                predicted_categories=[],
             )
-
-        l_pos = best_pos if best_pos is not None else DEFAULT_MISSING_LOGPROB
-        l_neg = best_neg if best_neg is not None else DEFAULT_MISSING_LOGPROB
-        p_sensitive = compute_binary_logprob_probability(l_pos, l_neg)
-        is_sensitive = p_sensitive >= self.positive_threshold
-        return StagePrediction(
-            verdict=VerdictStatus.SENSITIVE if is_sensitive else VerdictStatus.SAFE,
-            risk_score=p_sensitive,
-            predicted_categories=["SENSITIVE"] if is_sensitive else [],
-        )
-
-    async def predict(self, frame: FrameCandidate) -> StagePrediction:
-        """Score a single frame candidate via calibrated logprob softmax."""
-        data_uri = encode_frame_png_data_uri(frame.rgb_array)
-        if self._http_client is not None:
-            return await self._call_chat_completion(self._http_client, data_uri)
-        async with httpx.AsyncClient(
-            transport=self._transport,
-            timeout=self.timeout_sec,
-        ) as client:
-            return await self._call_chat_completion(client, data_uri)
+        if is_refusal_text(content_text):
+            return flagged_prediction(VerdictStatus.MODEL_REFUSED)
+        cleaned = (content_text or "").strip().lower()
+        if cleaned in POSITIVE_TOKENS:
+            return self._binary(1.0)
+        if cleaned in NEGATIVE_TOKENS:
+            return self._binary(0.0)
+        return error_prediction("unparseable_answer")
 
 
-class RestClassifierAdapter:
+class RestClassifierAdapter(EndpointAdapter):
     """Stage 2 adapter posting raw PNG bytes to a local classifier microservice."""
 
     def __init__(
@@ -266,56 +306,27 @@ class RestClassifierAdapter:
         transport: httpx.AsyncBaseTransport | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
-        self.endpoint_url = validate_endpoint_url(
-            endpoint_url,
-            allow_non_private=allow_non_private,
-        )
+        super().__init__(endpoint_url, allow_non_private, timeout_sec, transport, http_client)
         self.positive_threshold = positive_threshold
-        self.timeout_sec = timeout_sec
-        self._transport = transport
-        self._http_client = http_client
 
-    async def _post_image(self, client: httpx.AsyncClient, png_bytes: bytes) -> StagePrediction:
-        response = await client.post(
-            self.endpoint_url,
-            content=png_bytes,
+    async def _score(self, frame: FrameCandidate) -> StagePrediction:
+        """POST raw PNG bytes of a frame to the configured local REST classifier."""
+        response = await self.client.post(
+            self.url,
+            content=encode_frame_png_bytes(frame.rgb_array),
             headers={"Content-Type": "image/png"},
         )
-        block_code = detect_provider_block(response.status_code, response.text)
-        if block_code is not None:
-            return StagePrediction(
-                verdict=VerdictStatus.PROVIDER_BLOCKED,
-                risk_score=1.0,
-                predicted_categories=[],
-                provider_code=block_code,
-            )
         if response.status_code >= 400:
-            return StagePrediction(
-                verdict=VerdictStatus.ERROR,
-                risk_score=0.0,
-                predicted_categories=[],
-                provider_code=f"http_{response.status_code}",
-            )
+            return status_error_prediction(response.status_code, response.text)
 
         payload = response.json()
-        raw_scores = payload.get("scores") or {}
-        scores = {str(k): float(v) for k, v in raw_scores.items()}
+        if not isinstance(payload, dict) or not payload.keys() & {"scores", "risk_score"}:
+            return error_prediction("invalid_response")
+        scores = {str(k): float(v) for k, v in dict(payload.get("scores") or {}).items()}
         risk_score = float(payload.get("risk_score", max(scores.values(), default=0.0)))
-        predicted_cats = [cat for cat, score in scores.items() if score >= self.positive_threshold]
         is_sensitive = risk_score >= self.positive_threshold
         return StagePrediction(
             verdict=VerdictStatus.SENSITIVE if is_sensitive else VerdictStatus.SAFE,
             risk_score=risk_score,
-            predicted_categories=predicted_cats,
+            predicted_categories=[c for c, s in scores.items() if s >= self.positive_threshold],
         )
-
-    async def predict(self, frame: FrameCandidate) -> StagePrediction:
-        """POST raw PNG bytes of a frame to the configured local REST classifier."""
-        png_bytes = encode_frame_png_bytes(frame.rgb_array)
-        if self._http_client is not None:
-            return await self._post_image(self._http_client, png_bytes)
-        async with httpx.AsyncClient(
-            transport=self._transport,
-            timeout=self.timeout_sec,
-        ) as client:
-            return await self._post_image(client, png_bytes)

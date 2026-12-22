@@ -76,6 +76,7 @@ jobs:
           safe = make_concentric_rgb(256, 256, ring=16)
           write_synthetic_png(media / "vault" / "sens_01.png", sens)
           write_synthetic_png(media / "benign" / "safe_01.png", safe)
+          (media / "vault" / "corrupt_01.png").write_bytes(b"not an image")
 
           bits, _ = compute_pdq(sens)
           (in_dir / "pdq_index.jsonl").write_text(
@@ -85,6 +86,7 @@ jobs:
           rows = [
               {"sample_id": "s1", "relative_path": "vault/sens_01.png", "media_type": "IMAGE", "ground_truth": "SENSITIVE", "categories": ["SENSITIVE"]},
               {"sample_id": "n1", "relative_path": "benign/safe_01.png", "media_type": "IMAGE", "ground_truth": "SAFE", "hard_negative_tag": "family_vacation"},
+              {"sample_id": "e1", "relative_path": "vault/corrupt_01.png", "media_type": "IMAGE", "ground_truth": "SAFE"},
           ]
           (in_dir / "manifest.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
           PY
@@ -109,11 +111,10 @@ jobs:
           python3 - <<'PY'
           import json, os, pathlib
           out_dir = pathlib.Path(os.environ["RUNNER_TEMP"]) / "zesb_out"
-          metrics_bytes = (out_dir / "metrics.json").read_bytes()
-          errors_bytes = (out_dir / "sanitized_errors.jsonl").read_bytes()
-          assert b"vault" not in metrics_bytes and b"sens_01.png" not in metrics_bytes
-          assert b"vault" not in errors_bytes and b"sens_01.png" not in errors_bytes
-          metrics = json.loads(metrics_bytes.decode("utf-8"))
+          written = b"".join(path.read_bytes() for path in out_dir.iterdir())
+          assert not any(token in written for token in (b"vault", b"sens_01.png", b"corrupt_01"))
+          metrics = json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
           assert metrics["effective_detection"]["f1"] == 1.0
+          assert metrics["total_samples"] == 3 and metrics["strict_taxonomy"]["error_rate"] > 0
           print("Air-gapped container smoke test passed:", metrics["effective_detection"])
           PY

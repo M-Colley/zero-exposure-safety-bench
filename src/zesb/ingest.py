@@ -11,44 +11,62 @@ import imagehash
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image, ImageOps
+from pydantic import ValidationError
 from scenedetect import ContentDetector, detect
 
-from zesb.schemas import DatasetSample, FrameCandidate, IngestConfig, MediaType
+from zesb.schemas import DatasetSample, FrameCandidate, IngestConfig, MediaType, SafeError
 
-CHUNK_SIZE_BYTES = 65_536
+
+class MediaReadError(SafeError):
+    """Media that cannot be read. Carries an opaque code and never a path or file name."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
 
 
 def compute_sha256(path: Path) -> str:
-    """Compute hex SHA-256 digest of a file using 64 KB streaming chunks."""
-    digest = hashlib.sha256()
+    """Compute the hex SHA-256 digest of a file without loading it into memory."""
     with path.open("rb") as handle:
-        while chunk := handle.read(CHUNK_SIZE_BYTES):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def load_manifest(manifest_path: Path) -> list[DatasetSample]:
-    """Load and validate newline-delimited JSON manifest entries."""
+    """Load newline-delimited JSON manifest entries.
+
+    Errors name the line and field only, because the offending value can hold a media path.
+    """
     samples: list[DatasetSample] = []
+    seen: set[str] = set()
     with manifest_path.open("r", encoding="utf-8") as handle:
         for line_no, raw_line in enumerate(handle, start=1):
             stripped = raw_line.strip()
             if not stripped:
                 continue
             try:
-                payload = json.loads(stripped)
-                samples.append(DatasetSample.model_validate(payload))
-            except Exception as exc:
-                raise ValueError(f"Invalid manifest entry at line {line_no}: {exc}") from exc
+                sample = DatasetSample.model_validate(json.loads(stripped))
+            except ValidationError as exc:
+                fields = sorted({".".join(map(str, e["loc"])) or "row" for e in exc.errors()})
+                raise SafeError(
+                    f"Invalid manifest entry at line {line_no}: check {', '.join(fields)}"
+                ) from None
+            except ValueError:
+                raise SafeError(f"Invalid manifest entry at line {line_no}: not JSON") from None
+            if sample.sample_id in seen:
+                raise SafeError(f"Duplicate sample_id at line {line_no}")
+            seen.add(sample.sample_id)
+            samples.append(sample)
     return samples
 
 
 def decode_image(image_path: Path) -> FrameCandidate:
     """Decode an image to an EXIF-transposed, metadata-stripped RGB uint8 candidate."""
-    with Image.open(image_path) as img:
-        transposed = ImageOps.exif_transpose(img)
-        rgb_image = transposed.convert("RGB")
-        rgb_array = np.asarray(rgb_image, dtype=np.uint8).copy()
+    try:
+        with Image.open(image_path) as img:
+            rgb_image = ImageOps.exif_transpose(img).convert("RGB")
+            rgb_array = np.asarray(rgb_image, dtype=np.uint8).copy()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        raise MediaReadError("undecodable_image") from None
     return FrameCandidate(
         frame_index=0,
         timestamp_sec=0.0,
@@ -109,18 +127,28 @@ def _collect_candidate_indices(
     return sorted(indices)
 
 
+def _frame_count(cap: cv2.VideoCapture) -> int:
+    """Number of frames the container announces."""
+    return int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+
 def extract_video_candidates(
     video_path: Path,
     config: IngestConfig | None = None,
 ) -> list[FrameCandidate]:
-    """Extract deduplicated RGB keyframes using scene boundaries and floor FPS."""
+    """Extract deduplicated RGB keyframes using scene boundaries and floor FPS.
+
+    Raises ``MediaReadError`` when less than ``min_decoded_fraction`` of the stream decodes,
+    because the frames that were never seen cannot be reported as safe.
+    """
     cfg = config or IngestConfig()
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
-        raise ValueError("Unable to open video stream for decoding")
+        raise MediaReadError("undecodable_video")
 
+    frame_idx = 0
     try:
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        total_frames = _frame_count(cap)
         raw_fps = float(cap.get(cv2.CAP_PROP_FPS))
         fps = raw_fps if raw_fps > 0.0 else 30.0
         target_indices = _collect_candidate_indices(
@@ -134,13 +162,12 @@ def extract_video_candidates(
         raw_candidates: list[FrameCandidate] = []
         if target_indices:
             target_set = set(target_indices)
-            max_target = target_indices[-1]
-            frame_idx = 0
-            while frame_idx <= max_target:
-                ok, bgr_frame = cap.read()
-                if not ok or bgr_frame is None:
-                    break
+            # grab() skips the colour conversion and copy for frames that are not sampled.
+            while frame_idx <= target_indices[-1] and cap.grab():
                 if frame_idx in target_set:
+                    ok, bgr_frame = cap.retrieve()
+                    if not ok or bgr_frame is None:
+                        break
                     rgb_frame: NDArray[np.uint8] = np.asarray(
                         cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB),
                         dtype=np.uint8,
@@ -156,6 +183,8 @@ def extract_video_candidates(
                 frame_idx += 1
     finally:
         cap.release()
+    if not raw_candidates or frame_idx < cfg.min_decoded_fraction * total_frames:
+        raise MediaReadError("truncated_video")
 
     return deduplicate_frames(
         raw_candidates,
@@ -169,7 +198,7 @@ def probe_video_duration(video_path: Path) -> float:
     try:
         if not cap.isOpened():
             return 0.0
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        total_frames = _frame_count(cap)
         fps = float(cap.get(cv2.CAP_PROP_FPS))
     finally:
         cap.release()
@@ -186,7 +215,7 @@ def ingest_sample(
     """Compute SHA-256 digest and decode frame candidates for one manifest sample."""
     media_path = sample.resolve_media_path(media_root)
     if not media_path.is_file():
-        raise FileNotFoundError(f"Media file not found for sample {sample.sample_id}")
+        raise MediaReadError("missing_file")
     sha256 = compute_sha256(media_path)
     if sample.media_type == MediaType.IMAGE:
         return sha256, [decode_image(media_path)]
