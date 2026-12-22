@@ -26,20 +26,28 @@ jobs:
           python-version: "3.13"
           enable-cache: true
 
-      - name: Install dependencies
-        run: uv sync --frozen --dev
+      - name: Test the detection benchmark without optional dependencies
+        run: |
+          uv sync --frozen --dev
+          uv run --frozen pytest -q
+
+      - name: Install the study dependencies
+        run: uv sync --frozen --dev --extra review
 
       - name: Run Ruff linter
-        run: uv run ruff check .
+        run: uv run --no-sync ruff check .
 
       - name: Check Ruff formatting
-        run: uv run ruff format --check .
+        run: uv run --no-sync ruff format --check .
 
       - name: Run strict Mypy typecheck
-        run: uv run mypy --strict src/zesb
+        run: uv run --no-sync mypy --strict src/zesb
 
-      - name: Run synthetic test suite
-        run: uv run pytest -v
+      - name: Install the browser
+        run: uv run --no-sync playwright install chromium
+
+      - name: Run the full test suite
+        run: uv run --no-sync pytest -v
 
   container-airgap-smoke:
     name: Rootless Air-Gapped OCI Smoke Test
@@ -118,3 +126,26 @@ jobs:
           assert metrics["total_samples"] == 3 and metrics["strict_taxonomy"]["error_rate"] > 0
           print("Air-gapped container smoke test passed:", metrics["effective_detection"])
           PY
+
+  study-airgap:
+    name: Study Without Network
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build the study container
+        run: docker build --target review -t zesb-review:ci .
+
+      - name: Run a complete simulated study with --network=none and --read-only
+        run: |
+          mkdir -m 0777 "$RUNNER_TEMP/study"
+          run() {
+            docker run --rm --network=none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=256m \
+              -v "$RUNNER_TEMP/study:/study" zesb-review:ci "$@"
+          }
+          run demo --out /study/demo
+          run check --config /study/demo/study.yaml
+          run simulate --config /study/demo/study.yaml --instance /study/run --participants 4
+          run export --config /study/demo/study.yaml --instance /study/run --out /study/export
+          test "$(wc -l < "$RUNNER_TEMP/study/export/trials.csv")" -eq 433

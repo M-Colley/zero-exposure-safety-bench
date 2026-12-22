@@ -16,6 +16,7 @@ from zesb.ingest import ingest_sample, load_manifest
 from zesb.metrics import compute_benchmark_metrics
 from zesb.perturbations import DEFAULT_PERTURBATIONS
 from zesb.report import build_sanitized_error_records, write_reports
+from zesb.review.cli import app as review_app
 from zesb.runlog import ResultLog, build_run_info
 from zesb.schemas import (
     BenchmarkConfig,
@@ -36,6 +37,8 @@ app = typer.Typer(
     no_args_is_help=True,
     pretty_exceptions_enable=False,
 )
+
+app.add_typer(review_app, name="review")
 
 
 def load_benchmark_config(config_path: Path) -> BenchmarkConfig:
@@ -336,6 +339,11 @@ def main() -> None:
         app()
     except SafeError as exc:
         raise SystemExit(f"zesb: {exc}") from None
+    except ModuleNotFoundError as exc:
+        raise SystemExit(
+            f"zesb: the package {exc.name} is missing. Install the extra 'review' for the study "
+            "or 'models' for the image models."
+        ) from None
     except Exception as exc:
         if os.environ.get("ZESB_DEBUG") == "1":
             raise

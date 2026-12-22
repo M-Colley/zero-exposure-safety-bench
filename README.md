@@ -205,6 +205,64 @@ docker run --rm \
 
 ---
 
+## Masked Review with AI Advice
+
+`zesb review` is a web interface and study platform for reviewers who see masked images while an AI analyzes the original. It measures how strongly images can be masked before reviewers stop noticing AI errors. The interface shows a masked image, the advice of an offline model, optionally a set of plausible answers with a mark for uncertain advice, and a button that reveals the original at a cost.
+
+Try it with synthetic shapes. No dataset, model, or network is needed:
+
+```bash
+uv sync --extra review
+uv run zesb review demo --out demo
+uv run zesb review serve --config demo/study.yaml --instance run --print-codes
+```
+
+Open `http://127.0.0.1:8080`, enter any address that ends in `example.org`, and copy the login code from the terminal. `zesb review simulate` runs the same study with simulated reviewers.
+
+| Part | Method | Library |
+| :--- | :--- | :--- |
+| Masking | Blur, pixelation, line drawing, flat-color silhouettes on one strength scale | OpenCV, SAM 2, scikit-image |
+| Strength scale | Share of detail that a classifier can still use, trained anew on masked photos for every setting | scikit-learn isotonic regression |
+| Advice | Frozen image encoders with a trained head or label names, vision-language models | Transformers |
+| Uncertainty | Conformal prediction sets, calibrated for the share of AI errors that reviewers see | MAPIE |
+| Session 1 | Three-objective Bayesian optimization of the interface for each person (exposure, accuracy, decision time) | BoTorch |
+| Session 2 | Unmasked view, fixed standard, group setup, and personal setup in Williams-square order. The personal setup comes from the model or from the person's own choice among the setups that keep accuracy within the tolerance. The fixed standard can get the same exposure as the group setup. | |
+| Feedback loop | Simulated retraining of a classifier on the decisions of the reviewers | scikit-learn, AutoGluon |
+| Interface | Server-side study logic, one custom trial plugin | FastAPI, jsPsych, SQLite |
+
+The server sends opaque trial tokens. Labels, conditions, and correct answers stay on the server, and an original leaves it only after the reveal is recorded. E-mail addresses, consent, and payments are stored in a separate file from responses. A reload or lost connection continues at the same trial.
+
+### Preparing a study
+
+```bash
+uv sync --extra models   # adds the image models; use a machine with a GPU
+uv run zesb review prepare --food101 food-101 --uecfood256 UECFOOD256 --out data
+uv run zesb review advise --data data --model siglip2 --method names       # benchmark only
+uv run zesb review advise --data data --model qwen3-vl --method question   # benchmark only
+uv run zesb review advise --data data --model resnet18 --study-accuracy 0.8
+uv run zesb review segment --data data
+uv run zesb review calibrate --data data --model clip
+uv run zesb review audit --data data --out audit                        # two people rate audit/index.html
+uv run zesb review apply-audit --data data ratings_1.csv ratings_2.csv
+uv run zesb review check --config study.yaml
+uv run zesb review serve --config study.yaml --instance main
+uv run zesb review freeze --config study.yaml --instance main           # after session 1
+uv run zesb review export --config study.yaml --instance main --out export
+uv run zesb review loop --data data --model qwen3-vl-embedding --export export --out loop.csv
+```
+
+The audit is needed because photos with wrong AI decisions include photos with wrong dataset labels. Raters see both names in random order and do not learn which one the AI gave.
+
+A classifier may recognize less in line drawings than people do, so its strength scale is a starting point. Fixed setups with `show_advice: false` and `reveal_cost: null` measure what people recognize in masked photos. `zesb review rescale` turns their accuracy into the strength scale.
+
+`docker build --target review -t zesb-review .` builds an offline container of this part. Your own material works in the same way: provide `items.jsonl`, `advice.jsonl`, a label set, and a study configuration as created by `zesb review demo`.
+
+### Data licenses
+
+This repository contains no photos. Food-101 images belong to their photographers and may be used within scientific fair use. UECFood-256 is limited to non-commercial research. The questionnaire in `trust.yaml` is licensed under CC BY-SA 4.0 by Moritz Körber.
+
+---
+
 ## Policy Taxonomies and Inspect AI Bridge
 
 Two reference YAML configurations ship in [`configs/`](configs/):
@@ -235,9 +293,11 @@ task = create_zesb_inspect_task(
 All automated tests generate synthetic RGB images and multi-scene `.mp4` videos at runtime in temporary directories, including raw-byte leak audits verifying that filenames, paths, and image headers never appear in outputs.
 
 ```bash
+uv sync --dev --extra review
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy --strict src/zesb
+uv run playwright install chromium
 uv run pytest -v
 ```
 
