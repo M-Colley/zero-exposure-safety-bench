@@ -174,8 +174,8 @@ def export_study(engine: Engine, out: Path) -> dict[str, int]:
 def people_scale(store: StudyStore, used: MaskScale) -> tuple[MaskScale, list[dict[str, Any]]]:
     """Strength scale from decisions of people without AI advice, and the accuracy behind it.
 
-    ``used`` is the scale with which the photos were masked. A classifier reads line drawings
-    worse than people do, so its scale is only a starting point.
+    ``used`` is the scale with which the photos were masked. A classifier may recognise
+    less in line drawings than people do, so its scale is only a starting point.
     """
     cells: defaultdict[tuple[MaskStyle, float], list[int]] = defaultdict(list)
     for row in store.all(
