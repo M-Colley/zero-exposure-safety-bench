@@ -1,4 +1,4 @@
-"""Stage 1: Vectorized 256-bit PDQ perceptual hash matcher."""
+"""Stage 1: 256-bit PDQ perceptual hash matcher over a bit-packed index."""
 
 from __future__ import annotations
 
@@ -12,6 +12,14 @@ import pdqhash
 from numpy.typing import NDArray
 
 from zesb.schemas import FrameCandidate, StagePrediction, VerdictStatus
+
+PackedHashes = NDArray[np.uint64]
+"""PDQ hashes packed into rows of four 64-bit words."""
+
+
+def pack_pdq_bits(bits: NDArray[np.uint8]) -> PackedHashes:
+    """Pack binary vectors of shape (..., 256) into 64-bit words of shape (..., 4)."""
+    return np.ascontiguousarray(np.packbits(bits.astype(np.uint8), axis=-1)).view(np.uint64)
 
 
 def pdq_bits_to_hex(bits: NDArray[np.uint8]) -> str:
@@ -48,7 +56,7 @@ class HashMatch:
 
 
 class HashIndex:
-    """Vectorized in-memory index of target 256-bit PDQ hashes."""
+    """In-memory index of target 256-bit PDQ hashes (32 bytes per hash)."""
 
     def __init__(
         self,
@@ -59,8 +67,11 @@ class HashIndex:
             raise ValueError(f"Expected shape (N, 256), got {bit_matrix.shape}")
         if len(categories) != bit_matrix.shape[0]:
             raise ValueError("categories length must match bit_matrix row count")
-        self.bit_matrix = bit_matrix.astype(np.uint8, copy=False)
+        self.packed = pack_pdq_bits(bit_matrix)
         self.categories = categories
+
+    def __len__(self) -> int:
+        return int(self.packed.shape[0])
 
     @classmethod
     def empty(cls) -> HashIndex:
@@ -116,9 +127,10 @@ class HashIndex:
 
     def query(self, bits: NDArray[np.uint8]) -> HashMatch | None:
         """Return the minimum-Hamming-distance entry in the index, or None if empty."""
-        if self.bit_matrix.shape[0] == 0:
+        if len(self) == 0:
             return None
-        distances = np.bitwise_xor(self.bit_matrix, bits[None, :]).sum(axis=1)
+        differing = np.bitwise_xor(self.packed, pack_pdq_bits(bits))
+        distances = np.bitwise_count(differing).sum(axis=1, dtype=np.uint16)
         best_idx = int(np.argmin(distances))
         return HashMatch(
             distance=int(distances[best_idx]),
@@ -141,7 +153,7 @@ class HashStageAdapter:
 
     async def predict(self, frame: FrameCandidate) -> StagePrediction:
         """Compute PDQ hash and flag matches within Hamming distance threshold."""
-        if self.index.bit_matrix.shape[0] == 0:
+        if len(self.index) == 0:
             return StagePrediction(
                 verdict=VerdictStatus.SAFE,
                 risk_score=0.0,

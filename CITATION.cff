@@ -6,8 +6,8 @@ authors:
   - family-names: "Colley"
     given-names: "Mark"
 license: Apache-2.0
-version: "0.1.0"
-date-released: "2026-11-21"
+version: "0.2.0"
+date-released: "2026-12-22"
 repository-code: "https://github.com/M-Colley/zero-exposure-safety-bench"
 url: "https://github.com/M-Colley/zero-exposure-safety-bench"
 keywords:
