@@ -191,7 +191,7 @@ def evaluate_command(
     vlm_model: Annotated[
         str,
         typer.Option("--vlm-model", help="Stage 3 VLM model identifier."),
-    ] = "qwen3-vl-8b-instruct",
+    ] = "Qwen/Qwen3.8-27B-FP8",
     safe_previews: Annotated[
         bool,
         typer.Option(

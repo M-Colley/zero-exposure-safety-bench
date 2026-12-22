@@ -34,12 +34,16 @@ Transform = Callable[[ImageArray, Item], ImageArray]
 
 CHECKPOINTS = {
     "resnet18": "microsoft/resnet-18",
-    "convnext": "facebook/convnext-tiny-224",
     "clip": "openai/clip-vit-base-patch32",
-    "siglip2": "google/siglip2-base-patch16-224",
-    "qwen3-vl": "Qwen/Qwen3-VL-2B-Instruct",
-    "qwen3-vl-embedding": "Qwen/Qwen3-VL-Embedding-2B",
+    "tipsv2": "google/tipsv2-b14",
+    "qwen3.5": "Qwen/Qwen3.5-0.8B",
+    "qwen3.8": "Qwen/Qwen3.8-27B",
+    "embeddinggemma2": "google/embeddinggemma-2",
 }
+"""Short names. Every other name is read as a Hugging Face repository or a local folder.
+
+The names cover the newest open models that load without code from the model repository.
+"""
 
 
 def read_rgb(path: Path) -> ImageArray:
@@ -95,11 +99,14 @@ class Embedder:
         tokenizer = AutoTokenizer.from_pretrained(self.checkpoint)
         prompts = [labels.prompt.format(label.name.lower()) for label in labels.labels]
         with self.torch.inference_mode():
-            # SigLIP was trained with padding to 64 tokens; CLIP ignores the padding.
+            # SigLIP and TIPS were trained with padding to 64 tokens; CLIP ignores the padding.
             tokens = tokenizer(prompts, padding="max_length", max_length=64, truncation=True)
             tokens = tokenizer.pad(tokens, return_tensors="pt").to(self.device)
             text = self._unit(_pooled(self.model.get_text_features(**tokens)))
-            scale = float(self.model.logit_scale.exp())
+            if hasattr(self.model, "logit_scale"):
+                scale = float(self.model.logit_scale.exp())
+            else:  # TIPS stores the temperature itself
+                scale = 1.0 / float(self.model.temperature)
         return softmax(scale * features @ text.T)
 
     def _unit(self, features: Any) -> Array:
@@ -109,7 +116,7 @@ class Embedder:
 
 
 class SentenceEmbedder(Embedder):
-    """Image encoder in the Sentence Transformers format, for example Qwen3-VL-Embedding."""
+    """Image encoder in the Sentence Transformers format, for example EmbeddingGemma 2."""
 
     def __init__(self, checkpoint: str) -> None:
         from sentence_transformers import SentenceTransformer
@@ -315,6 +322,7 @@ class VisionLanguageChooser:
             tokenize=True,
             return_dict=True,
             return_tensors="pt",
+            enable_thinking=False,  # the next token must be the letter
         ).to(self.device)
         with self.torch.inference_mode():
             logits = self.model(**inputs, logits_to_keep=1).logits[0, -1, self.letter_ids]

@@ -199,11 +199,15 @@ async def test_verifier_drops_categories_outside_the_taxonomy() -> None:
             }
         ],
     }
-    adapter = VLMVerifierAdapter(
-        taxonomy=TVEC.taxonomy,
-        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=body)),
-    )
+    requests: list[dict[str, Any]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=body)
+
+    adapter = VLMVerifierAdapter(taxonomy=TVEC.taxonomy, transport=httpx.MockTransport(answer))
     assert (await adapter.predict(FRAME)).predicted_categories == ["BRANDED_PUBLICATION"]
+    assert requests[0]["chat_template_kwargs"] == {"enable_thinking": False}
 
 
 def _outcome(verdict: VerdictStatus, score: float) -> FrameOutcome:

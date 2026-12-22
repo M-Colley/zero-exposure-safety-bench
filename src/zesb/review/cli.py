@@ -89,7 +89,7 @@ def advise(
     model: Annotated[
         str,
         typer.Option(
-            "--model", help="resnet18, convnext, clip, siglip2, qwen3-vl, or a checkpoint."
+            "--model", help="resnet18, clip, tipsv2, qwen3.5, qwen3.8, or any checkpoint."
         ),
     ],
     labels: LabelsOption = FOOD_LABELS,
@@ -145,20 +145,35 @@ def advise(
 
 
 @app.command()
-def segment(data: DataOption) -> None:
-    """Segment all photos outside the training split with SAM 2 for the silhouette style."""
+def segment(
+    data: DataOption,
+    model: Annotated[
+        str, typer.Option("--model", help="sam3, sam2, or a checkpoint of one of them.")
+    ] = "sam3",
+    labels: LabelsOption = FOOD_LABELS,
+    limit: Annotated[
+        int | None, typer.Option("--limit", min=1, help="Stop after this number of photos.")
+    ] = None,
+) -> None:
+    """Segment all photos outside the training split for the silhouette style."""
     import cv2
 
-    from zesb.review.masking import Segmenter
+    from zesb.review.masking import SEGMENTERS, load_segmenter
     from zesb.review.models import read_rgb
 
-    segmenter, folder = Segmenter(), data / "segments"
+    folder, objects = data / "segments", LabelSet.load(labels).objects
+    source, method = folder / "source.json", {"model": SEGMENTERS.get(model, model)}
+    method["objects"] = ", ".join(objects)
+    if source.exists() and json.loads(source.read_text(encoding="utf-8")) != method:
+        raise SafeError("The folder 'segments' holds masks of another model. Delete it first")
+    segmenter = load_segmenter(model, objects)
     folder.mkdir(exist_ok=True)
-    for item in read_items(data / "items.jsonl"):
-        path = folder / f"{item.item_id}.png"
-        if item.split != "train" and not path.exists():
-            encoded = cv2.imencode(".png", segmenter(read_rgb(data / "media" / item.file)))[1]
-            path.write_bytes(encoded.tobytes())
+    _json(source, method)
+    items = [item for item in read_items(data / "items.jsonl") if item.split != "train"]
+    photos = [(data / "media" / i.file, folder / f"{i.item_id}.png") for i in items]
+    for photo, path in [(p, s) for p, s in photos if not s.exists()][:limit]:
+        path.write_bytes(cv2.imencode(".png", segmenter(read_rgb(photo)))[1].tobytes())
+    typer.echo(f"{sum(path.exists() for _, path in photos)} of {len(photos)} photos segmented")
 
 
 @app.command()

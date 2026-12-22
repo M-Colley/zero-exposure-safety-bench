@@ -49,10 +49,11 @@ models = [
     "mapie>=1.2",
     "markdown-it-py>=4.0",
     "scikit-image>=0.26",
-    "sentence-transformers>=5.2",
+    "sentence-transformers>=6.3",
+    "sentencepiece>=0.2.1",
     "torch>=2.9",
     "torchvision>=0.24",
-    "transformers>=5.0",
+    "transformers>=5.27",
     "uvicorn>=0.38",
 ]
 # Ensembles for the feedback loop simulation.

@@ -19,16 +19,18 @@ from PIL import Image
 from tests.conftest import make_geometric_scene_rgb
 
 from zesb.review.advice import Advice, benchmark, build_advice, plausible_sets
+from zesb.review.cli import segment
 from zesb.review.config import BlockPlan, DesignSpace, Payment, Setup
 from zesb.review.demo import demo_scale
 from zesb.review.feedback import LoopSettings, ReviewRates, run_loop
-from zesb.review.items import Item, LabelSet, prepare_food, read_items
+from zesb.review.items import Item, LabelSet, prepare_food, read_items, write_jsonl
 from zesb.review.masking import (
     MASKED_STYLES,
     RAW_RANGE,
     MaskStyle,
     fallback_segments,
     fit_scale,
+    label_map,
 )
 from zesb.review.models import calibrate_masks, softmax
 from zesb.review.sampling import ItemPool, cell_counts, cell_of
@@ -175,6 +177,41 @@ def test_simulated_reviewer_can_lose_all_trust_in_the_ai() -> None:
     for _ in range(50):
         flagged, _, time_ms = reviewer.review(setup, 0.4, True, False, uncertain=False)
         assert isinstance(flagged, bool) and time_ms > 0
+
+
+def test_small_objects_lie_on_top_of_large_ones() -> None:
+    small, large = np.zeros((4, 6), dtype=bool), np.ones((4, 6), dtype=bool)
+    small[1:3, 1:3], large[:, 5] = True, False
+    segments = label_map([small, large], (4, 6))
+    assert (segments[small] == 2).all() and (segments[large & ~small] == 1).all()
+    assert (segments[:, 5] == 0).all()
+    assert not label_map([], (4, 6)).any()
+
+
+def test_segmentation_resumes_and_never_mixes_two_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    labels, media, calls = ROOT / "configs" / "labels_food.yaml", tmp_path / "media", []
+    media.mkdir()
+    items = [
+        Item(item_id=str(n), file=f"{n}.png", label="pho", source="food101", split=split)
+        for n, split in enumerate(("train", "calibration", "pool", "pool"))
+    ]
+    write_jsonl(tmp_path / "items.jsonl", items)
+    for item in items:
+        Image.fromarray(PHOTO).save(media / item.file)
+
+    def load(model: str, objects: list[str]) -> Any:
+        assert objects == FOOD.objects != []
+        return lambda rgb: calls.append(model) or fallback_segments(rgb)
+
+    monkeypatch.setattr("zesb.review.masking.load_segmenter", load)
+    segment(tmp_path, "sam3", labels, limit=1)
+    segment(tmp_path, "sam3", labels, limit=None)
+    assert calls == ["sam3"] * 3
+    assert sorted(p.stem for p in (tmp_path / "segments").glob("*.png")) == ["1", "2", "3"]
+    with pytest.raises(SafeError, match="another model"):
+        segment(tmp_path, "sam2", labels, limit=None)
 
 
 def test_unmasked_style_returns_the_photo_with_full_detail() -> None:

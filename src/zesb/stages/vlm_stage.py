@@ -64,7 +64,7 @@ class VLMVerifierAdapter(OpenAIEndpointAdapter):
         self,
         taxonomy: TaxonomyConfig,
         base_url: str = "http://127.0.0.1:8000/v1",
-        model: str = "qwen3-vl-8b-instruct",
+        model: str = "Qwen/Qwen3.8-27B-FP8",
         api_key: str = "local-token",
         allow_non_private: bool = False,
         timeout_sec: float = 60.0,
@@ -104,6 +104,8 @@ class VLMVerifierAdapter(OpenAIEndpointAdapter):
                     "schema": self.output_schema,
                 },
             },
+            # Current models reason at length by default, which delays every frame.
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         )
         raw_content = response.choices[0].message.content if response.choices else None
         if not raw_content:
