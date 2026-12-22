@@ -61,8 +61,19 @@ def test_person_logs_in_reveals_a_photo_and_reaches_the_main_blocks(
         page.click("text=Continue")
         page.click("text=Start")
 
+        lost: list[bool] = []
+
+        def lose_first_request(route: sync_api.Route) -> None:
+            if lost:
+                route.continue_()
+            else:
+                lost.append(True)
+                route.abort()
+
+        page.route("**/api/answer", lose_first_request)
         for number in range(1, 5):
             page.wait_for_selector(f"text=Photo {number} of 4")
+            page.wait_for_selector("button.flag:enabled")  # the photo is visible
             masked = page.get_attribute(".photo img", "src")
             if number == 1:
                 page.keyboard.press("r")
@@ -70,7 +81,10 @@ def test_person_logs_in_reveals_a_photo_and_reaches_the_main_blocks(
                     "old => document.querySelector('.photo img').src !== old", arg=masked
                 )
             page.click("button.flag" if number % 2 else "button.clear")
+            if number == 1:
+                page.wait_for_selector("#offline:visible")
             page.click("text=Next photo")
+            assert page.locator("#offline").is_hidden()
         page.wait_for_selector("text=You see the original photos.")
         browser.close()
 

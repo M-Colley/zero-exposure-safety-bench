@@ -6,6 +6,7 @@ body { color: var(--ink); }
 .page input:not([type=checkbox]):not([type=radio]), .page select, .page textarea { display: block; font: inherit; padding: .45rem; width: 100%; max-width: 24rem; box-sizing: border-box; }
 .page textarea { max-width: 100%; min-height: 5rem; }
 .page table { border-collapse: collapse; } .page th, .page td { border-bottom: 1px solid var(--line); padding: .3rem .8rem .3rem 0; text-align: left; }
+#offline:not([hidden]) { position: fixed; inset: 0 0 auto 0; z-index: 9; margin: 0; padding: .5rem; background: var(--warn); text-align: center; }
 .error { color: var(--flag); min-height: 1.5em; }
 .review { display: grid; grid-template-columns: minmax(0, 512px) minmax(16rem, 22rem); gap: 1.5rem; width: min(96vw, 60rem); margin: 0 auto; text-align: left; align-items: start; }
 .review header { grid-column: 1 / -1; display: flex; justify-content: space-between; color: var(--muted); font-size: .9rem; }

@@ -1,5 +1,6 @@
 /* Shows the screens that the server sends, one after another. All study logic is on the server. */
 const root = document.getElementById("study");
+const offline = document.getElementById("offline");
 const escapeHtml = (value) => {
   const node = document.createElement("span");
   node.textContent = value;
@@ -8,7 +9,9 @@ const escapeHtml = (value) => {
 const page = (html) => `<div class="page">${html}</div>`;
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-class NeedLogin extends Error {}
+class NeedLogin extends Error {
+  constructor() { super("You are no longer logged in."); }
+}
 
 /* Sends a request and repeats it while the connection fails. Repeated requests are harmless,
    because the server stores each answer once. */
@@ -21,11 +24,10 @@ async function call(path, body) {
       });
     } catch { /* offline: wait and repeat below */ }
     if (response && response.status === 401) throw new NeedLogin();
+    offline.hidden = Boolean(response && response.status < 500);
     if (response && response.ok) return response;
     if (response && response.status < 500) throw new Error((await response.json()).detail || "Request refused");
-    document.title = "Connection lost, retrying";
     await pause(Math.min(1000 * 2 ** attempt, 15000));
-    document.title = "Photo review study";
   }
 }
 const json = async (path, body) => (await call(path, body)).json();
@@ -136,6 +138,12 @@ async function login() {
   }
 }
 
+function showError(error) {
+  root.innerHTML = page(`<h1>Something went wrong</h1><p>${escapeHtml(error.message)}</p><p>Please reload the page. Your progress is saved.</p>`);
+}
+/* Errors inside a trial do not reach main(). */
+window.addEventListener("unhandledrejection", (event) => showError(event.reason));
+
 async function main() {
   await run([{
     type: jsPsychBrowserCheck, features: ["width", "mobile"],
@@ -149,7 +157,7 @@ async function main() {
       if (screen === null) return;
     } catch (error) {
       if (error instanceof NeedLogin) { await login(); screen = null; continue; }
-      root.innerHTML = page(`<h1>Something went wrong</h1><p>${escapeHtml(error.message)}</p><p>Please reload the page. Your progress is saved.</p>`);
+      showError(error);
       return;
     }
   }

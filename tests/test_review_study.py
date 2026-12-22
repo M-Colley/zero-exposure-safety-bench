@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import re
 from collections import Counter, defaultdict
 from datetime import timedelta
 from pathlib import Path
@@ -321,6 +322,22 @@ def test_exported_trials_follow_the_design(completed: tuple[Site, Path]) -> None
             assert (r["advised_flag"] == r["target"]) == (r["advice_correct"] == "1")
 
 
+def test_export_separates_identifying_answers_and_dates(completed: tuple[Site, Path]) -> None:
+    _, out = completed
+    assert {(r["step"], r["item"]) for r in _table(out / "answers_private.csv")} == {
+        ("about", "age"),
+        ("closing", "comment"),
+    }
+    assert {r["step"][:5] for r in _table(out / "answers.csv")} == {"trust"}
+    for row in _table(out / "participants.csv"):
+        assert (row["complete_1"], row["complete_2"]) == ("1", "1")
+        assert float(row["minutes_1"]) >= 0
+    for table in out.glob("*.csv"):
+        text = table.read_text(encoding="utf-8")
+        assert "@" not in text
+        assert not re.search(r"20\d\d-\d\d-\d\d", text)
+
+
 def test_conditions_are_counterbalanced_and_use_the_frozen_setups(
     completed: tuple[Site, Path],
 ) -> None:
@@ -424,3 +441,5 @@ def test_session_2_opens_only_inside_its_window(
     assert screen_after(7) == "wait"  # the setups are not frozen yet
     engine.store.freeze({"group": "{}"})
     assert [screen_after(d) for d in (5, 7, 13)] == ["wait", "intro_2", "expired"]
+    engine.pilot = True
+    assert screen_after(0.1) == "intro_2"

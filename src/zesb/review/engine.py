@@ -128,13 +128,14 @@ class Engine:
         return None
 
     def opening(self, code: str) -> tuple[datetime, datetime] | None:
-        """Window for session 2, or None before session 1 is complete."""
+        """Window for session 2, or None before session 1 is complete. Pilots do not wait."""
         finished = self.store.finished_steps(code).get("end_1")
         if finished is None:
             return None
         end = datetime.fromisoformat(finished)
         plan = self.config.session_2
-        return end + timedelta(days=plan.earliest_day), end + timedelta(days=plan.latest_day)
+        first = 0 if self.pilot else plan.earliest_day
+        return end + timedelta(days=first), end + timedelta(days=plan.latest_day)
 
     def screen(self, code: str) -> dict[str, Any]:
         """Description of what the browser shows next."""
@@ -172,15 +173,21 @@ class Engine:
         html = MARKDOWN.render(source)
         return {"screen": "text", "step": step, "html": html, "final": final}
 
-    def _form(self, step: Step) -> dict[str, Any]:
+    def read_form(self, step: Step) -> dict[str, Any]:
+        """Form as written in the text folder."""
         name = "trust" if step.kind == "survey" else step.name
         content: dict[str, Any] = yaml.safe_load(self._read(f"{name}.yaml"))
+        return content
+
+    def _form(self, step: Step) -> dict[str, Any]:
+        content = self.read_form(step)
         if "intro" in content:
             content["intro"] = MARKDOWN.render(content["intro"])
         if step.kind == "survey" and step.block != self._check_block:
             content["items"] = [i for i in content["items"] if "expected" not in i]
         for item in content.get("items", []):
             item.pop("expected", None)
+            item.pop("private", None)
         return content
 
     @cached_property

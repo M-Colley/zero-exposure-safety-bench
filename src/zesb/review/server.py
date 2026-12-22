@@ -183,9 +183,11 @@ def create_app(
     def step(body: StepRequest, code: Participant) -> dict[str, Any]:
         if body.step == "consent":
             identity.consent(code, engine.config.version)
+            engine.submit(code, body.step, {})
         elif not identity.has_consented(code):
             raise HTTPException(403, "Consent is missing")
-        engine.submit(code, body.step, dict(body.answers))
+        else:
+            engine.submit(code, body.step, dict(body.answers))
         return engine.screen(code)
 
     @app.post("/api/reveal")

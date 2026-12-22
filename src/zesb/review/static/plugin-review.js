@@ -58,6 +58,11 @@ var jsPsychReview = (() => {
     trial(display, parameters) { void this.show(display, parameters); }
 
     async show(display, { trial, block, on_reveal, on_answer }) {
+      const button = (label, className, disabled) => {
+        const node = text("button", label, `jspsych-btn ${className}`);
+        node.disabled = disabled;
+        return node;
+      };
       const root = text("div", "", "review");
       const header = document.createElement("header");
       header.append(
@@ -71,8 +76,8 @@ var jsPsychReview = (() => {
       const frame = text("div", "", "photo");
       frame.append(image);
 
-      const flag = text("button", "Flag (F)", "jspsych-btn flag");
-      const clear = text("button", "Do not flag (J)", "jspsych-btn clear");
+      const flag = button("Flag (F)", "flag", true);
+      const clear = button("Do not flag (J)", "clear", true);
       const actions = text("div", "", "actions");
       actions.append(flag, clear);
       const left = document.createElement("div");
@@ -80,8 +85,7 @@ var jsPsychReview = (() => {
 
       let reveal = null;
       if (block.style !== "none") {
-        reveal = text("button", `Show original (R): costs ${block.reveal_cost} points`, "jspsych-btn");
-        reveal.disabled = Boolean(trial.original);
+        reveal = button(`Show original (R): costs ${block.reveal_cost} points`, "reveal", true);
         const row = text("div", "", "actions");
         row.append(reveal);
         left.append(row);
@@ -97,6 +101,8 @@ var jsPsychReview = (() => {
       await image.decode().catch(() => undefined);
       await new Promise((resolve) => requestAnimationFrame(resolve));
       const onset = performance.now();
+      flag.disabled = clear.disabled = false;
+      if (reveal) reveal.disabled = Boolean(trial.original);
 
       let hidden = 0;
       let hiddenSince = null;
@@ -122,10 +128,10 @@ var jsPsychReview = (() => {
         if (answered) return;
         answered = true;
         const time = performance.now() - onset;
-        [flag, clear, reveal].forEach((button) => { if (button) button.disabled = true; });
+        [flag, clear, reveal].forEach((node) => { if (node) node.disabled = true; });
         const result = await on_answer(trial, flagged, time, hidden);
         if (result.correct === undefined) { finish(); return; }
-        const next = text("button", "Next photo", "jspsych-btn");
+        const next = button("Next photo", "next", false);
         next.addEventListener("click", finish);
         feedback.append(
           `${result.correct ? "Correct." : "Wrong."} This is: ${result.name}. ` +

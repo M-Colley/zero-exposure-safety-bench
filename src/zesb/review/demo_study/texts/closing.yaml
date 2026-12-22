@@ -1,3 +1,3 @@
 intro: "# Final question"
 items:
-  - {id: comment, type: text, optional: true, text: "Do you have any comments?"}
+  - {id: comment, type: text, optional: true, private: true, text: "Do you have any comments?"}

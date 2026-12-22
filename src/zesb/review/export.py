@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 from collections.abc import Iterable, Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -80,18 +81,49 @@ def optimisation_rows(engine: Engine, codes: Sequence[str]) -> list[dict[str, An
     return rows
 
 
+def _participant_rows(engine: Engine) -> list[dict[str, Any]]:
+    """Completion and duration of both sessions. Dates stay in the database."""
+    rows = []
+    for person in engine.store.all("SELECT * FROM participants ORDER BY number"):
+        steps = engine.store.finished_steps(person["code"])
+
+        def minutes(first: str, last: str, steps: dict[str, str] = steps) -> float | None:
+            if last not in steps:
+                return None
+            start, end = (datetime.fromisoformat(steps[name]) for name in (first, last))
+            return round((end - start).total_seconds() / 60, 1)
+
+        row = dict(person)
+        del row["created"]
+        rows.append(
+            row
+            | {
+                "complete_1": int("end_1" in steps),
+                "complete_2": int("debrief" in steps),
+                "minutes_1": minutes("intro_1", "end_1"),
+                "minutes_2": minutes("intro_2", "debrief"),
+            }
+        )
+    return rows
+
+
 def export_study(engine: Engine, out: Path) -> dict[str, int]:
-    """Write all tables without personal data. Practice blocks are marked by their phase."""
+    """Write all tables without addresses and dates. Practice blocks are marked by their phase.
+
+    Answers to form items marked ``private: true`` go to ``answers_private.csv``. This file is
+    not meant for publication, because demographic data and free text can identify a person.
+    """
     out.mkdir(parents=True, exist_ok=True)
     store = engine.store
-    people = [
-        dict(row)
-        | {
-            "finished_1": store.finished_steps(row["code"]).get("end_1"),
-            "finished_2": store.finished_steps(row["code"]).get("debrief"),
-        }
-        for row in store.all("SELECT * FROM participants ORDER BY number")
-    ]
+    people = _participant_rows(engine)
+    private = {
+        (step.name, item["id"])
+        for step in engine.schedule
+        if step.kind == "form"
+        for item in engine.read_form(step)["items"]
+        if item.get("private")
+    }
+    answers = [dict(row) for row in store.all("SELECT * FROM answers ORDER BY code, step, item")]
     trials = []
     for row in store.all(
         "SELECT t.*, b.phase, b.condition, b.setup, b.visible_detail, b.served, p.pilot "
@@ -99,9 +131,10 @@ def export_study(engine: Engine, out: Path) -> dict[str, int]:
         "WHERE t.answered_at IS NOT NULL ORDER BY p.number, t.session, b.started, t.trial"
     ):
         record = dict(row)
-        del record["token"]
-        setup = json.loads(record.pop("setup"))
         record["revealed"] = int(record["revealed_at"] is not None)
+        for name in ("token", "shown_at", "revealed_at", "answered_at"):
+            del record[name]
+        setup = json.loads(record.pop("setup"))
         trials.append(record | setup)
     frozen = []
     for row in store.all("SELECT name, selection FROM frozen ORDER BY name"):
@@ -121,7 +154,12 @@ def export_study(engine: Engine, out: Path) -> dict[str, int]:
     return {
         "participants": _write(out / "participants.csv", people),
         "trials": _write(out / "trials.csv", trials),
-        "answers": _write(out / "answers.csv", map(dict, store.all("SELECT * FROM answers"))),
+        "answers": _write(
+            out / "answers.csv", [a for a in answers if (a["step"], a["item"]) not in private]
+        ),
+        "answers_private": _write(
+            out / "answers_private.csv", [a for a in answers if (a["step"], a["item"]) in private]
+        ),
         "optimisation": _write(
             out / "optimisation.csv", optimisation_rows(engine, codes), delimiter=";"
         ),

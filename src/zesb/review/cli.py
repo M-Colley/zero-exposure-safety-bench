@@ -53,8 +53,8 @@ def _features(model: str, items: list[Item], data: Path) -> tuple[Embedder, Arra
     return embedder, embed_items(embedder, items, data / "media", cache=cache)
 
 
-def _read_advice(data: Path) -> list[Advice]:
-    lines = (data / "advice.jsonl").read_text(encoding="utf-8").splitlines()
+def _read_advice(path: Path) -> list[Advice]:
+    lines = path.read_text(encoding="utf-8").splitlines()
     return [Advice.model_validate_json(line) for line in lines]
 
 
@@ -132,6 +132,7 @@ def advise(
     if study_accuracy is not None:
         advice = build_advice(items, probabilities, label_set, coverage, study_accuracy)
         write_jsonl(data / "advice.jsonl", advice)
+        (data / "advice_unaudited.jsonl").unlink(missing_ok=True)
 
 
 @app.command()
@@ -196,7 +197,7 @@ def audit(
 
     count = write_audit(
         read_items(data / "items.jsonl"),
-        _read_advice(data),
+        _read_advice(data / "advice.jsonl"),
         LabelSet.load(labels),
         data / "media",
         out,
@@ -213,9 +214,11 @@ def apply_audit_command(
     """Remove wrong advice that was not confirmed by all raters."""
     from zesb.review.sheets import apply_audit
 
-    advice = _read_advice(data)
+    original = data / "advice_unaudited.jsonl"
+    if not original.exists():
+        (data / "advice.jsonl").rename(original)
+    advice = _read_advice(original)
     kept, kappa = apply_audit(advice, ratings)
-    (data / "advice.jsonl").rename(data / "advice_unaudited.jsonl")
     write_jsonl(data / "advice.jsonl", kept)
     wrong = [sum(not a.decision_correct for a in group) for group in (advice, kept)]
     typer.echo(f"Confirmed {wrong[1]} of {wrong[0]} AI errors, kappa {kappa:.2f}")
@@ -228,7 +231,7 @@ def check(config: ConfigOption) -> None:
     from zesb.review.sampling import ItemPool, supply
 
     study = StudyConfig.load(config)
-    advice = _read_advice(study.data)
+    advice = _read_advice(study.data / "advice.jsonl")
     typer.echo("source       target  advice   items  per person  views per item")
     for row in supply(study, ItemPool(advice)):
         cell = row.cell
@@ -260,7 +263,11 @@ def probes(
     from zesb.review.sheets import write_probes
 
     label_set = LabelSet.load(labels)
-    correct = {a.item_id for a in _read_advice(data) if a.label_correct and a.confidence > 0.95}
+    correct = {
+        a.item_id
+        for a in _read_advice(data / "advice.jsonl")
+        if a.label_correct and a.confidence > 0.95
+    }
     items = [i for i in read_items(data / "items.jsonl") if i.item_id in correct]
     chosen = [next(i for i in items if i.label == label) for label in label_set.ids[::7][:examples]]
     write_probes(chosen, label_set, MaskScale.load(data / "mask_scale.json"), data / "media", out)
@@ -290,7 +297,9 @@ def serve(
     instance: InstanceOption,
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port")] = 8080,
-    pilot: Annotated[bool, typer.Option("--pilot", help="Mark new participants as pilot.")] = False,
+    pilot: Annotated[
+        bool, typer.Option("--pilot", help="Mark people as pilot; session 2 opens at once.")
+    ] = False,
     print_codes: Annotated[
         bool, typer.Option("--print-codes", help="Print login codes; for local tests only.")
     ] = False,
