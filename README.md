@@ -226,7 +226,7 @@ Open `http://127.0.0.1:8080`, enter any address that ends in `example.org`, and 
 | Advice | Frozen image encoders with a trained head or label names, vision-language models | Transformers |
 | Uncertainty | Conformal prediction sets, calibrated for the share of AI errors that reviewers see | MAPIE |
 | Session 1 | Three-objective Bayesian optimization of the interface for each person (exposure, accuracy, decision time) | BoTorch |
-| Session 2 | Unmasked view, fixed standard, group setup, and personal setup in Williams-square order. The personal setup comes from the model or from the person's own choice among the setups that keep accuracy within the tolerance. | |
+| Session 2 | Unmasked view, fixed standard, group setup, and personal setup in Williams-square order. The personal setup comes from the model or from the person's own choice among the setups that keep accuracy within the tolerance. The fixed standard can get the same exposure as the group setup. | |
 | Feedback loop | Simulated retraining of a classifier on the decisions of the reviewers | scikit-learn, AutoGluon |
 | Interface | Server-side study logic, one custom trial plugin | FastAPI, jsPsych, SQLite |
 

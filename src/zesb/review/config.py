@@ -147,8 +147,8 @@ class TestSession(BaseModel):
     per person, this is often the group setup. ``personal: choice`` lets each person choose
     between the best setups of all styles that keep the accuracy within the tolerance.
 
-    ``match_exposure`` replaces the strength of ``standard`` by the one at which the model
-    predicts the exposure of the group setup. Without it, a difference between both setups can
+    ``match_exposure`` gives ``standard`` the reveal cost of the group setup and the strength at
+    which the model predicts the same exposure. Without it, a difference between both setups can
     come from the amount of detail alone.
     """
 

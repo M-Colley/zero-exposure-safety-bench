@@ -333,9 +333,12 @@ class GroupModel:
         return group.model_copy(update={"pareto": list(best.values()) or [group.chosen]})
 
     def matched(self, setup: Setup, selection: Selection) -> Selection:
-        """The given setup at the strength with the predicted exposure of a selected setup."""
-        strengths = self.space.strengths_of(setup.style)
-        variants = [setup.model_copy(update={"strength": s}) for s in strengths]
+        """The given setup with the reveal cost and the predicted exposure of a selected setup."""
+        cost = selection.chosen.setup.reveal_cost
+        variants = [
+            setup.model_copy(update={"strength": strength, "reveal_cost": cost})
+            for strength in self.space.strengths_of(setup.style)
+        ]
         predicted = self.predict(variants, None)
         closest = int(np.abs(-predicted[:, 0] - selection.chosen.exposure).argmin())
         estimate = self._estimate(closest, predicted, variants)
