@@ -270,7 +270,7 @@ def test_interview_page_shows_every_style_and_needs_no_other_file(
     out = tmp_path / "probes.html"
     probes(data=demo_config.parent / "data", out=out, labels=demo_config.with_name("labels.yaml"))
     page = out.read_text(encoding="utf-8")
-    assert all(page.count(f"<th>{style.value.capitalize()}</th>") == 1 for style in MASKED_STYLES)
+    assert all(page.count(f"<th>{style.value.capitalize()}</th>") == 4 for style in MASKED_STYLES)
     assert page.count("<img") == page.count("src='data:image/jpeg;base64,")
     assert "Display B" in page
 
