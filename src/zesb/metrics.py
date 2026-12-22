@@ -130,19 +130,6 @@ def _confusion_counts(y_true: list[int], y_pred: list[int]) -> ConfusionCounts:
     return ConfusionCounts(tn=tn, fp=fp, fn=fn, tp=tp)
 
 
-def _recall_at_precision(
-    y_true: list[int],
-    y_score: list[float],
-    min_precision: float,
-) -> float:
-    if not any(y_true):
-        return 0.0
-    precision, recall, _ = precision_recall_curve(y_true, y_score)
-    # Exclude the final synthetic point (precision=1.0, recall=0.0) from non-trivial matches
-    valid_mask = precision[:-1] >= min_precision
-    if not np.any(valid_mask):
-        return 0.0
-    return float(np.max(recall[:-1][valid_mask]))
 def _ranking_metrics(
     y_true: Sequence[int] | NDArray[np.int64],
     y_score: Sequence[float] | NDArray[np.float64],
@@ -171,10 +158,6 @@ def wilson_interval(successes: int, trials: int) -> tuple[float, float]:
     return float(interval.low), float(interval.high)
 
 
-def _safe_binary_pr_auc(y_true: list[int], y_score: list[float]) -> float:
-    if not any(y_true):
-        return 0.0
-    return float(average_precision_score(y_true, y_score))
 def _bootstrap_intervals(
     y_true: list[int], y_score: list[float], resamples: int, seed: int = 0
 ) -> dict[str, tuple[float, float]]:
@@ -227,50 +210,6 @@ def _compute_multilabel_metrics(
     if not ordered:
         return 0.0, 0.0, {}
 
-    cat_to_idx = {cat: idx for idx, cat in enumerate(ordered_cats)}
-    y_true_mat = np.zeros((len(results), len(ordered_cats)), dtype=np.int64)
-    y_pred_mat = np.zeros((len(results), len(ordered_cats)), dtype=np.int64)
-
-    for row_idx, res in enumerate(results):
-        true_cats = (
-            res.true_categories
-            if res.true_categories
-            else (["SENSITIVE"] if res.ground_truth == GroundTruthState.SENSITIVE else [])
-        )
-        for cat in true_cats:
-            y_true_mat[row_idx, cat_to_idx[cat]] = 1
-
-        if res.verdict == VerdictStatus.SENSITIVE:
-            pred_cats = res.predicted_categories if res.predicted_categories else ["SENSITIVE"]
-            for cat in pred_cats:
-                y_pred_mat[row_idx, cat_to_idx[cat]] = 1
-
-    micro_f1 = float(f1_score(y_true_mat, y_pred_mat, average="micro", zero_division=0))
-    macro_f1 = float(f1_score(y_true_mat, y_pred_mat, average="macro", zero_division=0))
-
-    per_cat_pr_auc: dict[str, float] = {}
-    for cat, col_idx in cat_to_idx.items():
-        col_true = y_true_mat[:, col_idx].tolist()
-        col_scores = [
-            y_score[i]
-            if (
-                results[i].verdict == VerdictStatus.SENSITIVE
-                and cat
-                in (
-                    results[i].predicted_categories
-                    if results[i].predicted_categories
-                    else ["SENSITIVE"]
-                )
-            )
-            else 0.0
-            for i in range(len(results))
-        ]
-        # Use continuous risk_score directly if only one category exists; otherwise gated score
-        if len(ordered_cats) == 1:
-            col_scores = y_score
-        per_cat_pr_auc[cat] = _safe_binary_pr_auc(col_true, col_scores)
-
-    return micro_f1, macro_f1, per_cat_pr_auc
     y_true = np.array([[cat in cats for cat in ordered] for cats in truth], dtype=np.int64)
     y_pred = np.array([[cat in cats for cat in ordered] for cats in predicted], dtype=np.int64)
     # One category uses the continuous risk score; several gate it by the predicted category.
