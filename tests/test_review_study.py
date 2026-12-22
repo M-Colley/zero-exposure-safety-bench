@@ -499,13 +499,20 @@ def test_people_can_choose_their_personal_setup(demo_config: Path, tmp_path: Pat
         row["name"]: Selection.model_validate_json(row["selection"]).chosen
         for row in site.engine.store.all("SELECT name, selection FROM frozen")
     }
-    assert frozen["standard"].setup.style is site.engine.config.session_2.standard.style
+    standard = site.engine.config.session_2.standard
+    assert frozen["standard"].setup.same_view(standard)
+    assert not any(s.same_view(standard) for s in (frozen["group"].setup, *options))
     assert frozen["standard"].setup.reveal_cost == frozen["group"].setup.reveal_cost
     assert abs(frozen["standard"].exposure - frozen["group"].exposure) < 0.2
     used = site.engine.store.all("SELECT setup FROM blocks WHERE condition = 'standard'")
     assert {Setup.model_validate_json(r["setup"]) for r in used} == {frozen["standard"].setup}
     with pytest.raises(SafeError, match="does not exist"):
         site.engine.example(len(options), 0)
+
+    changes["session_1"] = {"space": {"styles": ["blur"], "show_uncertainty": [False]}}
+    path.write_text(yaml.safe_dump(changes), encoding="utf-8")
+    with pytest.raises(SafeError, match="match_exposure needs"):
+        StudyConfig.load(path)
 
 
 def test_feedback_loop_uses_the_observed_review_rates(

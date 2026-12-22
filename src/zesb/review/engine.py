@@ -547,13 +547,16 @@ class Engine:
         if len(data) < 2:
             raise SafeError("At least two participants must have completed session 1")
         model = fit(self.config.session_1.space, data)
+        standard = self.config.session_2.standard
+        if self.config.session_2.match_exposure:
+            model.candidates = [s for s in model.candidates if not s.same_view(standard)]
         tolerance = self.config.accuracy_tolerance
         chosen = {"group": model.select(tolerance)}
         chosen |= {code: model.select(tolerance, person=code) for code in data}
         if self.config.session_2.personal == "choice":
             chosen["options"] = model.options(tolerance)
         if self.config.session_2.match_exposure:
-            chosen["standard"] = model.matched(self.config.session_2.standard, chosen["group"])
+            chosen["standard"] = model.matched(standard, chosen["group"])
         self.store.freeze({name: s.model_dump_json() for name, s in chosen.items()})
         return chosen
 

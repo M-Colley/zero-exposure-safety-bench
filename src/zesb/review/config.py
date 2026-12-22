@@ -30,6 +30,10 @@ class Setup(BaseModel):
     reveal_cost: int | None = Field(default=0, ge=0)
     show_advice: bool = True
 
+    def same_view(self, other: Setup) -> bool:
+        """Whether both setups use the same masking style and the same advice display."""
+        return (self.style, self.show_uncertainty) == (other.style, other.show_uncertainty)
+
 
 class Points(BaseModel):
     """Points per decision. A missed target costs more than a false alarm."""
@@ -148,9 +152,10 @@ class TestSession(BaseModel):
     between the best setups of all styles that keep the accuracy within the tolerance.
 
     ``match_exposure`` gives ``standard`` the reveal cost of the group setup and the strength at
-    which the model predicts the same exposure. All styles are then limited to the strengths that
-    the style of ``standard`` can produce, so that a match exists. Without it, a difference
-    between both setups can come from the amount of detail alone.
+    which the model predicts the same exposure. Without it, a difference between both setups can
+    come from the amount of detail alone. Two rules make the comparison possible. All styles are
+    limited to the strengths that the style of ``standard`` can produce. The selected setups
+    differ from ``standard`` in style or advice display.
     """
 
     __test__ = False
@@ -219,6 +224,13 @@ class StudyConfig(BaseModel):
     session_2: TestSession
     accuracy_tolerance: float = Unit
     payment: Payment
+
+    @model_validator(mode="after")
+    def _check(self) -> StudyConfig:
+        space, standard = self.session_1.space, self.session_2.standard
+        if self.session_2.match_exposure and all(s.same_view(standard) for s in space.setups()):
+            raise ValueError("match_exposure needs a second style or advice display")
+        return self
 
     @classmethod
     def load(cls, path: Path) -> StudyConfig:
