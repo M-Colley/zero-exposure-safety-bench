@@ -60,12 +60,12 @@ class Engine:
         # The models are small. Several threads slow them down by orders of magnitude on a
         # machine that is busy with other work.
         torch.set_num_threads(1)
-        self.config = config
         self.store = store
         self.pilot = pilot
         self.places = config.payment.pilots if pilot else config.payment.participants
         self.labels = LabelSet.load(config.labels)
         self.scale = MaskScale.load(config.data / "mask_scale.json")
+        self.config = self._limited(config)
         advice = [
             Advice.model_validate_json(line)
             for line in (config.data / "advice.jsonl").read_text(encoding="utf-8").splitlines()
@@ -75,6 +75,23 @@ class Engine:
         self._locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
         self._optimiser = threading.Semaphore(1)
         self._check_content()
+
+    def _limited(self, config: StudyConfig) -> StudyConfig:
+        """Configuration whose optimiser proposes only masks that the styles can produce."""
+        limits = self.scale.reachable
+        for setup in (config.session_2.standard, *config.session_1.fixed):
+            low, high = limits.get(setup.style, (0.0, 1.0))
+            if not low - 1e-9 <= setup.strength <= high + 1e-9:
+                raise SafeError(
+                    f"The style {setup.style.value} offers strengths from {low:.2f} to {high:.2f}, "
+                    f"but the study uses {setup.strength:.2f}"
+                )
+        try:
+            space = config.session_1.space.within(limits)
+        except ValueError as exc:
+            raise SafeError(f"The mask scale does not fit the study: {exc}") from None
+        session = config.session_1.model_copy(update={"space": space})
+        return config.model_copy(update={"session_1": session})
 
     def _check_content(self) -> None:
         """Read every text and photo reference now, so gaps appear before participants do."""

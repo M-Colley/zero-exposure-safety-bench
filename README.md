@@ -222,7 +222,7 @@ Open `http://127.0.0.1:8080`, enter any address that ends in `example.org`, and 
 | Part | Method | Library |
 | :--- | :--- | :--- |
 | Masking | Blur, pixelation, line drawing, flat-color silhouettes on one strength scale | OpenCV, SAM 2, scikit-image |
-| Strength scale | Share of detail that a classifier trained on unmasked photos can still use | scikit-learn isotonic regression |
+| Strength scale | Share of detail that a classifier can still use, trained anew on masked photos for every setting | scikit-learn isotonic regression |
 | Advice | Frozen image encoders with a trained head or label names, vision-language models | Transformers |
 | Uncertainty | Conformal prediction sets, calibrated for the share of AI errors that reviewers see | MAPIE |
 | Session 1 | Three-objective Bayesian optimization of the interface for each person (exposure, accuracy, decision time) | BoTorch |

@@ -21,6 +21,7 @@ from numpy.typing import NDArray
 from pydantic import BaseModel, Field
 
 from zesb.review.items import STRICT
+from zesb.schemas import SafeError
 
 ImageArray = NDArray[np.uint8]
 Segments = NDArray[np.uint8]
@@ -130,6 +131,8 @@ class MaskScale(BaseModel):
 
     ``raw`` and ``detail`` are tabulated on a common grid of strengths per style. ``detail`` is
     the classifier accuracy that remains, rescaled so that 0 is chance and 1 is unmasked.
+    ``reachable`` holds the lowest and highest strength that a style can produce. A line drawing,
+    for example, always lacks colour, so it has no weak version.
     """
 
     model_config = STRICT
@@ -138,6 +141,7 @@ class MaskScale(BaseModel):
     strengths: list[float] = Field(min_length=2)
     raw: dict[MaskStyle, list[float]]
     detail: dict[MaskStyle, list[float]]
+    reachable: dict[MaskStyle, tuple[float, float]]
 
     def raw_value(self, style: MaskStyle, strength: float) -> float:
         """Raw parameter of a style at a strength in [0, 1]."""
@@ -179,12 +183,14 @@ def fit_scale(
     chance: float,
     detail_range: tuple[float, float] = (0.9, 0.05),
     steps: int = 21,
+    precision: float = 0.01,
 ) -> MaskScale:
     """Turn measured classifier accuracy per raw parameter into a common strength scale.
 
     Accuracy is made monotone with isotonic regression over the logarithm of the parameter.
     Strength then lowers the visible detail linearly between the two ends of ``detail_range``.
-    A style that cannot reach an end of the range keeps the closest value it reaches.
+    Strengths at which a style misses the wanted detail by more than ``precision`` are outside its
+    reachable range.
     """
     from sklearn.isotonic import IsotonicRegression
 
@@ -192,6 +198,7 @@ def fit_scale(
     wanted = np.interp(strengths, [0.0, 1.0], detail_range)
     raw: dict[MaskStyle, list[float]] = {}
     detail: dict[MaskStyle, list[float]] = {}
+    reachable: dict[MaskStyle, tuple[float, float]] = {}
     for style, grid in raw_grid.items():
         share = np.clip((accuracy[style] - chance) / (unmasked_accuracy - chance), 0.0, 1.0)
         log_raw = np.log(grid)
@@ -200,8 +207,19 @@ def fit_scale(
         smooth = smooth - 1e-6 * np.arange(len(smooth))
         position = np.interp(-wanted, -smooth, log_raw)
         raw[style] = [float(v) for v in np.exp(position)]
-        detail[style] = [float(v) for v in np.interp(position, log_raw, smooth)]
-    return MaskScale(proxy=proxy, strengths=[float(s) for s in strengths], raw=raw, detail=detail)
+        reached = np.interp(position, log_raw, smooth)
+        detail[style] = [float(v) for v in reached]
+        hits = strengths[np.abs(reached - wanted) <= precision]
+        if not len(hits):
+            raise SafeError(f"The style {style.value} never keeps between 5% and 90% of the detail")
+        reachable[style] = (float(hits[0]), float(hits[-1]))
+    return MaskScale(
+        proxy=proxy,
+        strengths=[float(s) for s in strengths],
+        raw=raw,
+        detail=detail,
+        reachable=reachable,
+    )
 
 
 def fallback_segments(rgb: ImageArray, scale: float = 300.0) -> Segments:

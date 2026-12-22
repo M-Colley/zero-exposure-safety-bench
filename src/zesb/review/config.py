@@ -65,7 +65,10 @@ class BlockPlan(BaseModel):
 
 
 class DesignSpace(BaseModel):
-    """Setups the optimiser may propose. All combinations are enumerated."""
+    """Setups the optimiser may propose. All combinations are enumerated.
+
+    ``ranges`` limits the strength of single styles, for example ``{blur: [0.3, 1.0]}``.
+    """
 
     model_config = STRICT
 
@@ -73,19 +76,36 @@ class DesignSpace(BaseModel):
     strengths: list[float] = Field(min_length=2)
     show_uncertainty: list[bool] = Field(min_length=1)
     reveal_costs: list[int] = Field(min_length=1)
+    ranges: dict[MaskStyle, tuple[float, float]] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _check(self) -> DesignSpace:
         if MaskStyle.NONE in self.styles:
             raise ValueError("the unmasked view is measured in the baseline block")
+        for style in self.styles:
+            if len(self.strengths_of(style)) < 2:
+                raise ValueError(f"the style {style.value} needs at least two strengths")
         return self
+
+    def strengths_of(self, style: MaskStyle) -> list[float]:
+        """Allowed strengths of a style."""
+        low, high = self.ranges.get(style, (0.0, 1.0))
+        return [s for s in self.strengths if low - 1e-9 <= s <= high + 1e-9]
+
+    def within(self, limits: dict[MaskStyle, tuple[float, float]]) -> DesignSpace:
+        """The same space without strengths outside the given limits."""
+        ranges = {}
+        for style in self.styles:
+            low, high = self.ranges.get(style, (0.0, 1.0))
+            ranges[style] = (max(low, limits[style][0]), min(high, limits[style][1]))
+        return DesignSpace.model_validate(self.model_dump() | {"ranges": ranges})
 
     def setups(self) -> list[Setup]:
         """Every setup in the space."""
         return [
             Setup(style=style, strength=strength, show_uncertainty=shown, reveal_cost=cost)
             for style in self.styles
-            for strength in self.strengths
+            for strength in self.strengths_of(style)
             for shown in self.show_uncertainty
             for cost in self.reveal_costs
         ]

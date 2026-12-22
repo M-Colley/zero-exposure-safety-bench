@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import string
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -72,10 +73,14 @@ class Embedder:
         self.device = "cuda" if self.torch.cuda.is_available() else "cpu"
         self.model = AutoModel.from_pretrained(self.checkpoint).eval().to(self.device)
         self.processor = AutoImageProcessor.from_pretrained(self.checkpoint)
+        # Half precision is two to three times as fast where the hardware supports it.
+        supported = getattr(self.torch.cpu, "_is_avx512_bf16_supported", lambda: False)
+        self.half = self.device == "cuda" or supported()
 
     def images(self, batch: Sequence[ImageArray]) -> Array:
         """Unit-length embeddings of RGB images."""
-        with self.torch.inference_mode():
+        half = self.torch.autocast(self.device, dtype=self.torch.bfloat16, enabled=self.half)
+        with self.torch.inference_mode(), half:
             inputs = self.processor(images=list(batch), return_tensors="pt").to(self.device)
             if hasattr(self.model, "get_image_features"):
                 features = _pooled(self.model.get_image_features(**inputs))
@@ -164,13 +169,16 @@ def embed_items(
     batch_size: int = 32,
 ) -> Array:
     """Embed items in order and store the result in ``cache``."""
+
+    def load(item: Item) -> ImageArray:
+        image = read_rgb(media_dir / item.file)
+        return image if transform is None else transform(image, item)
+
     chunks = []
-    for start in range(0, len(items), batch_size):
-        batch = items[start : start + batch_size]
-        images = [read_rgb(media_dir / item.file) for item in batch]
-        if transform is not None:
-            images = [transform(image, item) for image, item in zip(images, batch, strict=True)]
-        chunks.append(embedder.images(images))
+    with ThreadPoolExecutor() as pool:
+        for start in range(0, len(items), batch_size):
+            images = list(pool.map(load, items[start : start + batch_size]))
+            chunks.append(embedder.images(images))
     features = np.concatenate(chunks)
     if cache is not None:
         cache.parent.mkdir(parents=True, exist_ok=True)
@@ -189,20 +197,23 @@ def train_head(features: Array, item_labels: Sequence[str], labels: LabelSet) ->
 
 def calibrate_masks(
     embedder: Embedder,
-    head: Any,
-    items: Sequence[Item],
+    train: Sequence[Item],
+    test: Sequence[Item],
     media_dir: Path,
     labels: LabelSet,
     segments_dir: Path | None = None,
-    grid: int = 9,
+    grid: int = 6,
 ) -> tuple[MaskScale, dict[str, Any]]:
-    """Measure how much detail each mask setting removes and build the common strength scale.
+    """Measure how much usable detail each mask setting leaves and build the strength scale.
 
-    ``head`` is a classifier trained on unmasked photos. Items must come from photos that
-    neither the head nor the study uses, which is the split ``calibration``.
+    For every setting, a classifier is trained on photos masked in this way and tested on other
+    photos masked in the same way. A classifier trained on unmasked photos would not do, because
+    it fails on line drawings of any precision: they are an unfamiliar kind of image to it. The
+    test photos must not occur in the study.
     """
+    items = [*train, *test]
     index = {label_id: i for i, label_id in enumerate(labels.ids)}
-    truth = np.array([index[item.label] for item in items])
+    truth = np.array([index[item.label] for item in test])
     segments: dict[str, NDArray[np.uint8]] = {}
 
     def accuracy(style: MaskStyle, raw: float) -> float:
@@ -216,7 +227,8 @@ def calibrate_masks(
             return apply_raw(image, style, raw, segments.get(item.item_id))
 
         features = embed_items(embedder, items, media_dir, transform=mask)
-        return float((head.predict(features) == truth).mean())
+        head = train_head(features[: len(train)], [item.label for item in train], labels)
+        return float((head.predict(features[len(train) :]) == truth).mean())
 
     unmasked = accuracy(MaskStyle.NONE, 0.0)
     raw_grid = {style: np.geomspace(*RAW_RANGE[style], grid) for style in MASKED_STYLES}
@@ -232,7 +244,8 @@ def calibrate_masks(
         chance=1.0 / len(labels.labels),
     )
     record = {
-        "items": len(items),
+        "training_photos": len(train),
+        "test_photos": len(test),
         "unmasked_accuracy": unmasked,
         "raw": {style.value: raws.tolist() for style, raws in raw_grid.items()},
         "accuracy": {style.value: values.tolist() for style, values in measured.items()},

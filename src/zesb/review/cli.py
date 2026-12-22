@@ -157,34 +157,34 @@ def segment(data: DataOption) -> None:
 @app.command()
 def calibrate(
     data: DataOption,
-    model: Annotated[str, typer.Option("--model", help="Classifier that measures detail.")],
+    model: Annotated[str, typer.Option("--model", help="Encoder that measures detail.")],
     labels: LabelsOption = FOOD_LABELS,
-    per_label: Annotated[int, typer.Option("--per-label", min=5)] = 30,
+    train_per_label: Annotated[int, typer.Option("--train-per-label", min=5)] = 50,
+    test_per_label: Annotated[int, typer.Option("--test-per-label", min=5)] = 30,
 ) -> None:
     """Measure the detail each mask setting removes and write the common strength scale."""
-    from zesb.review.models import calibrate_masks, load_embedder, train_head
+    from zesb.review.models import calibrate_masks, load_embedder
 
     label_set, items = LabelSet.load(labels), read_items(data / "items.jsonl")
-    features = _features(model, items, data)
-    train = np.array([item.split == "train" for item in items])
-    head = train_head(features[train], [i.label for i in items if i.split == "train"], label_set)
-    sample = [
-        item
-        for label in label_set.ids
-        for item in [i for i in items if i.split == "calibration" and i.label == label][:per_label]
-    ]
+
+    def sample(split: str, count: int) -> list[Item]:
+        groups = ([i for i in items if (i.split, i.label) == (split, k)] for k in label_set.ids)
+        return [item for group in groups for item in group[:count]]
+
     segments = data / "segments"
     scale, record = calibrate_masks(
         load_embedder(model),
-        head,
-        sample,
+        sample("train", train_per_label),
+        sample("calibration", test_per_label),
         data / "media",
         label_set,
         segments_dir=segments if segments.exists() else None,
     )
     scale.save(data / "mask_scale.json")
     _json(data / "mask_calibration.json", record)
-    typer.echo(f"Unmasked accuracy {record['unmasked_accuracy']:.3f} on {record['items']} photos")
+    typer.echo(f"Unmasked accuracy {record['unmasked_accuracy']:.3f}")
+    for style, (low, high) in scale.reachable.items():
+        typer.echo(f"{style.value:12s} strengths {low:.2f} to {high:.2f}")
 
 
 @app.command()

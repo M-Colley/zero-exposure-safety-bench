@@ -121,23 +121,26 @@ def initial_setups(space: DesignSpace, count: int, seed: int) -> list[Setup]:
     """
     from scipy.stats import qmc
 
-    levels: list[list[Any]] = [
-        space.styles,
-        space.strengths,
-        space.show_uncertainty,
-        space.reveal_costs,
-    ]
-    points = qmc.Sobol(d=len(levels), scramble=True, rng=seed).random_base2(
+    points = qmc.Sobol(d=4, scramble=True, rng=seed).random_base2(
         math.ceil(math.log2(max(count, 2)))
     )[:count]
     np.random.default_rng(seed).shuffle(points)
-    return [
-        Setup(style=style, strength=strength, show_uncertainty=shown, reveal_cost=cost)
-        for style, strength, shown, cost in (
-            [options[int(u * len(options))] for u, options in zip(point, levels, strict=True)]
-            for point in points
+
+    def pick(options: Sequence[Any], u: float) -> Any:
+        return options[int(u * len(options))]
+
+    setups = []
+    for point in points:
+        style = pick(space.styles, point[0])
+        setups.append(
+            Setup(
+                style=style,
+                strength=pick(space.strengths_of(style), point[1]),
+                show_uncertainty=pick(space.show_uncertainty, point[2]),
+                reveal_cost=pick(space.reveal_costs, point[3]),
+            )
         )
-    ]
+    return setups
 
 
 def _tensors(x: NDArray[np.float64], blocks: Sequence[BlockResult]) -> tuple[Any, Any, Any]:

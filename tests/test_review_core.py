@@ -19,12 +19,18 @@ from PIL import Image
 from tests.conftest import make_geometric_scene_rgb
 
 from zesb.review.advice import Advice, benchmark, build_advice, plausible_sets
-from zesb.review.config import BlockPlan, Payment
+from zesb.review.config import BlockPlan, DesignSpace, Payment
 from zesb.review.demo import demo_scale
 from zesb.review.feedback import LoopSettings, ReviewRates, run_loop
 from zesb.review.items import Item, LabelSet, prepare_food, read_items
-from zesb.review.masking import MASKED_STYLES, MaskStyle, fallback_segments
-from zesb.review.models import calibrate_masks, embed_items, softmax, train_head
+from zesb.review.masking import (
+    MASKED_STYLES,
+    RAW_RANGE,
+    MaskStyle,
+    fallback_segments,
+    fit_scale,
+)
+from zesb.review.models import calibrate_masks, softmax
 from zesb.review.sampling import ItemPool, cell_counts, cell_of
 from zesb.review.sheets import apply_audit, write_audit
 from zesb.schemas import SafeError
@@ -128,13 +134,37 @@ def test_calibration_measures_accuracy_on_masked_photos(
 
     monkeypatch.setattr("zesb.review.models.fallback_segments", segment)
     encoder: Any = _Gradients()
-    features = embed_items(encoder, items, tmp_path)
-    head = train_head(features, [item.label for item in items], FOOD)
-    scale, record = calibrate_masks(encoder, head, items, tmp_path, FOOD, grid=4)
+    scale, record = calibrate_masks(encoder, items[:16], items[16:], tmp_path, FOOD, grid=4)
     assert record["unmasked_accuracy"] == 1.0
     assert record["accuracy"]["blur"][0] > record["accuracy"]["blur"][-1]
     assert len(calls) == len(items)  # one segmentation per photo, not one per strength
     assert scale.raw_value(MaskStyle.BLUR, 0.2) < scale.raw_value(MaskStyle.BLUR, 0.8)
+
+
+def test_styles_offer_only_strengths_that_they_can_produce() -> None:
+    grid = {style: np.geomspace(*RAW_RANGE[style], 6) for style in MASKED_STYLES}
+    accuracy = {style: np.linspace(0.95, 0.03, 6) for style in MASKED_STYLES}
+    accuracy[MaskStyle.LINES] = np.linspace(0.50, 0.20, 6)  # no colour, but edges always remain
+    scale = fit_scale("test", grid, accuracy, unmasked_accuracy=0.97, chance=0.03)
+    assert scale.reachable[MaskStyle.BLUR] == (0.0, 1.0)
+    low, high = scale.reachable[MaskStyle.LINES]
+    assert (low, high) == pytest.approx((0.5, 0.85))
+    assert scale.visible_detail(MaskStyle.LINES, 0.6) == pytest.approx(
+        scale.visible_detail(MaskStyle.BLUR, 0.6), abs=0.01
+    )
+    space = DesignSpace(
+        styles=list(MASKED_STYLES),
+        strengths=[0.0, 0.25, 0.5, 0.75, 1.0],
+        show_uncertainty=[False],
+        reveal_costs=[1],
+        ranges={MaskStyle.BLUR: (0.2, 1.0)},
+    )
+    limited = space.within(scale.reachable)
+    assert limited.strengths_of(MaskStyle.LINES) == [0.5, 0.75]
+    assert limited.strengths_of(MaskStyle.BLUR) == [0.25, 0.5, 0.75, 1.0]
+    assert len(limited.setups()) == 2 + 4 + 5 + 5
+    with pytest.raises(ValueError, match="at least two strengths"):
+        space.within(scale.reachable | {MaskStyle.LINES: (0.9, 1.0)})
 
 
 def test_unmasked_style_returns_the_photo_with_full_detail() -> None:
