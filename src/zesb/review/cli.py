@@ -265,14 +265,12 @@ def probes(
     from zesb.review.sheets import write_probes
 
     label_set = LabelSet.load(labels)
-    correct = {
-        a.item_id
-        for a in _read_advice(data / "advice.jsonl")
-        if a.label_correct and a.confidence > 0.95
-    }
-    items = [i for i in read_items(data / "items.jsonl") if i.item_id in correct]
-    chosen = [next(i for i in items if i.label == label) for label in label_set.ids[::7][:examples]]
-    write_probes(chosen, label_set, MaskScale.load(data / "mask_scale.json"), data / "media", out)
+    advice = sorted(_read_advice(data / "advice.jsonl"), key=lambda a: a.confidence)
+    clearest = {a.label: a.item_id for a in advice if a.label_correct}
+    names = [label for label in label_set.ids if label in clearest]
+    wanted = {clearest[label] for label in names[:: max(1, len(names) // examples)][:examples]}
+    chosen = [item for item in read_items(data / "items.jsonl") if item.item_id in wanted]
+    write_probes(chosen, label_set, MaskScale.load(data / "mask_scale.json"), data, out)
 
 
 @app.command()

@@ -17,8 +17,8 @@ import numpy as np
 
 from zesb.review.advice import Advice
 from zesb.review.items import Item, LabelSet
-from zesb.review.masking import MASKED_STYLES, MaskScale
-from zesb.review.models import read_rgb
+from zesb.review.masking import MASKED_STYLES, MaskScale, MaskStyle, fallback_segments
+from zesb.review.models import read_rgb, read_segments
 from zesb.review.sampling import Cell, cell_of
 from zesb.schemas import SafeError
 
@@ -91,13 +91,17 @@ def apply_audit(advice: Sequence[Advice], ratings: Sequence[Path]) -> tuple[list
     return kept, kappa
 
 
+ADVICE_DISPLAYS = """<section><h2>Two displays of the AI advice</h2><div class='panels'>
+<div class='panel'><small>Display A</small><p><b>Ramen</b><br>Flag</p></div>
+<div class='panel'><small>Display B</small><p><b>Ramen</b><br>Flag</p>
+<p>Also plausible:<br>Pho (do not flag)</p>
+<p class='uncertain'>Uncertain: the plausible answers need different decisions.</p></div>
+<div class='panel'><small>Below the masked photo</small>
+<p><button>Show original: costs 5 points</button></p></div></div></section>"""
+
+
 def write_probes(
-    items: Sequence[Item],
-    labels: LabelSet,
-    scale: MaskScale,
-    media_dir: Path,
-    out: Path,
-    strengths: Sequence[float] = (0.2, 0.5, 0.8),
+    items: Sequence[Item], labels: LabelSet, scale: MaskScale, data: Path, out: Path
 ) -> None:
     """Self-contained page with masked examples and advice displays for the interviews."""
 
@@ -107,24 +111,34 @@ def write_probes(
         encoded = cv2.imencode(".jpg", cv2.cvtColor(small, cv2.COLOR_RGB2BGR))[1]
         return f"<img alt='' src='data:image/jpeg;base64,{base64.b64encode(encoded).decode()}'>"
 
+    def row(style: MaskStyle, rgb: np.ndarray, segments: np.ndarray) -> str:
+        low, high = scale.reachable[style]
+        cells = "".join(
+            f"<td>{picture(scale.apply(rgb, style, strength, segments))}"
+            f"<br><small>strength {strength:.2f}</small></td>"
+            for strength in (low, (low + high) / 2, high)
+        )
+        return f"<tr><th>{style.value.capitalize()}</th>{cells}</tr>"
+
     sections = []
     for number, item in enumerate(items, start=1):
-        rgb = read_rgb(media_dir / item.file)
-        rows = "".join(
-            f"<tr><th>{style.value.capitalize()}</th>"
-            + "".join(f"<td>{picture(scale.apply(rgb, style, s))}</td>" for s in strengths)
-            + "</tr>"
-            for style in MASKED_STYLES
-        )
-        name = html.escape(labels[item.label].name)
+        rgb = read_rgb(data / "media" / item.file)
+        stored = data / "segments" / f"{item.item_id}.png"
+        segments = read_segments(stored) if stored.exists() else fallback_segments(rgb)
+        rows = "".join(row(style, rgb, segments) for style in MASKED_STYLES)
         sections.append(
-            f"<section><h2>Example {number}</h2><table><tr><th></th><th>Weak</th><th>Medium</th>"
-            f"<th>Strong</th></tr>{rows}</table><details><summary>Original</summary>"
-            f"{picture(rgb)} {name}</details></section>"
+            f"<section><h2>Example {number}</h2><table><tr><th></th><th>Weakest</th>"
+            f"<th>Medium</th><th>Strongest</th></tr>{rows}</table>"
+            f"<details><summary>Original</summary>{picture(rgb)} "
+            f"{html.escape(labels[item.label].name)}</details></section>"
         )
     out.write_text(
-        "<!doctype html><meta charset='utf-8'><title>Interview examples</title><style>"
-        "body{font:16px/1.5 system-ui;margin:1.5rem}th{text-align:left;padding-right:1rem}"
-        "td{padding:.3rem}section{break-after:page}</style>" + "".join(sections),
+        "<!doctype html><html lang='en-GB'><meta charset='utf-8'><title>Interview examples</title>"
+        "<style>body{font:16px/1.5 system-ui;margin:1.5rem}th{text-align:left;padding-right:1rem}"
+        "td{padding:.3rem}section{break-after:page}.panels{display:flex;gap:1rem}"
+        ".panel{border:1px solid #bbb;border-radius:6px;padding:.8rem 1rem;width:16rem}"
+        ".uncertain{background:#fff4d6;padding:.3rem .5rem}</style>"
+        + "".join(sections)
+        + ADVICE_DISPLAYS,
         encoding="utf-8",
     )

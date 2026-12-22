@@ -19,13 +19,13 @@ pytest.importorskip("fastapi")
 from starlette.testclient import TestClient
 
 from zesb.review import optimise
-from zesb.review.cli import simulate_study
+from zesb.review.cli import probes, simulate_study
 from zesb.review.config import Setup, StudyConfig
 from zesb.review.demo import create_demo
 from zesb.review.engine import CONDITIONS, WILLIAMS_SQUARE, Engine, open_engine
 from zesb.review.export import export_study, payment_rows, waiting_rows
 from zesb.review.feedback import observed_rates
-from zesb.review.masking import MaskStyle
+from zesb.review.masking import MASKED_STYLES, MaskStyle
 from zesb.review.optimise import BlockResult, GroupModel, initial_setups, propose
 from zesb.review.server import create_app, normalise_email
 from zesb.review.store import CODES_PER_MINUTE, PLACE_RESERVED, IdentityStore, now
@@ -262,6 +262,17 @@ def test_initial_setups_cover_all_styles_and_differ_between_people(demo_config: 
     assert initial_setups(space, 8, 3) == initial_setups(space, 8, 3)
     first = Counter(order[0] for order in orders)
     assert len(first) == 4 and max(first.values()) < 20
+
+
+def test_interview_page_shows_every_style_and_needs_no_other_file(
+    demo_config: Path, tmp_path: Path
+) -> None:
+    out = tmp_path / "probes.html"
+    probes(data=demo_config.parent / "data", out=out, labels=demo_config.with_name("labels.yaml"))
+    page = out.read_text(encoding="utf-8")
+    assert all(page.count(f"<th>{style.value.capitalize()}</th>") == 1 for style in MASKED_STYLES)
+    assert page.count("<img") == page.count("src='data:image/jpeg;base64,")
+    assert "Display B" in page
 
 
 def test_model_proposal_is_reproducible_and_failure_falls_back(
